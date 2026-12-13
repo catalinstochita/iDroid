@@ -17,6 +17,7 @@ add_executable(ikernel
   kernel/vm.cpp
   kernel/loader.cpp
   kernel/commpage.cpp
+  kernel/counter.cpp
   kernel/path.cpp
   kernel/identity.cpp
   kernel/signals.cpp
