@@ -367,8 +367,9 @@ func rewriteTpidrro(b []byte, m mapping) int {
 // host. XPACD becomes a NOP too: the data pointers it strips were never signed (a canonical
 // user address has nothing where the signature would be), and dyld4 strips one in each
 // step of its loader lists (AuthenticatedValue). PACGA (a keyed hash: there is no plain
-// form), LDRAA whose offset no LDR takes and FJCVTZS are left; so is code outside the
-// cache (dyld itself, the programs).
+// form, and the key is ikernel's, drawn at each boot: ikernel rewrites a PACGA that traps
+// to a branch into a stub of its own, docs/pacga.md), LDRAA whose offset no LDR takes and
+// FJCVTZS are left; so is code outside the cache (dyld itself, the programs).
 // Two more are rewritten only for a host without PAuth (Options.NoPauth), where each is a
 // trap and ikernel does in software exactly what the plain form does; a host with PAuth
 // runs them as they are. XPACI becomes a NOP: the compiler strips a code pointer to check

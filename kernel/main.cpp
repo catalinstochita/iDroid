@@ -22,6 +22,7 @@
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "isa_compat.h"
 #include "torch.h"
 #include "wifi.h"
 #include "commpage.h"
@@ -51,7 +52,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
   exit(2);
@@ -133,6 +134,7 @@ int main(int argc, char** argv) {
       probe_add(addr, hits, reg, off, off2);
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--pacga-trap")) isa_compat::set_pacga_stubs(false);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {

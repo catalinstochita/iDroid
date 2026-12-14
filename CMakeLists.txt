@@ -22,6 +22,7 @@ add_executable(ikernel
   kernel/cred.cpp
   kernel/vm.cpp
   kernel/loader.cpp
+  kernel/pacga.cpp
   kernel/commpage.cpp
   kernel/counter.cpp
   kernel/path.cpp

@@ -483,10 +483,10 @@ int deallocate(uint64_t a, uint64_t size) {
   return 0;
 }
 
-bool write_code(uint64_t addr, const void* bytes, size_t n) {
+bool write_code(uint64_t addr, const void* bytes, size_t n, bool cache_kept) {
   uint64_t page = round_down(addr), len = round_up(addr + n) - page;
   memobj::prepare_write(page, len);
-  note_ro_cache_write(page, len);
+  if (!cache_kept) note_ro_cache_write(page, len);
   void* at = reinterpret_cast<void*>(page);
   if (mprotect(at, len, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
     memcpy(reinterpret_cast<void*>(addr), bytes, n);
