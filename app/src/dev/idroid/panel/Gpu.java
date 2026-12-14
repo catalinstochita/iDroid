@@ -231,7 +231,8 @@ final class Gpu {
                 Process p = launch(cmd, dir, log, a.small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
+                    Probe probe = a.effectiveProbe(device, home, log, from);
+                    Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + probe + ")");
                     remember(c, home, a, !timedOut);
                     if (beforeOptions != null && !prepDone) {
                         beforeOptions.run();
@@ -240,7 +241,7 @@ final class Gpu {
                     if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
-                            if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS))
+                            if (device == Device.PHONE && (probe == Probe.SERVICES || probe == Probe.APPS))
                                 PosterCache.refresh(root);
                             else PosterCache.refreshEmpty(root);
                         } catch (IOException e) {
@@ -250,7 +251,7 @@ final class Gpu {
                     if (a.probe == Probe.SERVICES)
                         return serviceOptions(home, true, device == Device.PHONE && enableCamera);
                     List<String> o = options(c, home, a, enableCamera);
-                    if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
+                    if (probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
                 if (p.isAlive()) timedOut = true;
@@ -319,7 +320,8 @@ final class Gpu {
         log.delete();
         try {
             boolean timedOut = false;
-            for (Attempt a : attempts(c, home, Device.current(c))) {
+            Device device = Device.current(c);
+            for (Attempt a : attempts(c, home, device)) {
                 List<String> cmd = a.command(c, host);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
@@ -329,7 +331,7 @@ final class Gpu {
                 boolean ended = end(p);
                 if (up) {
                     remember(c, home, a, !timedOut);
-                    return a.probe;
+                    return a.effectiveProbe(device, home, log, from);
                 }
                 if (!ended) break;
             }
@@ -351,6 +353,15 @@ final class Gpu {
             this.small = small;
             this.adapt = adapt;
             this.probe = probe;
+        }
+
+        // A phone's adapter that bridges ordered attachment access gives the iOS
+        // compositor its blends: backboardd draws with the GPU too.
+        Probe effectiveProbe(Device device, File home, File log, long from) {
+            boolean full = probe == Probe.APPS && adapt && device == Device.PHONE
+                    && !new File(home, "gpu-apps-only").exists()
+                    && says(log, from, "ordered attachment access bridged");
+            return full ? Probe.YES : probe;
         }
 
         List<String> command(Context c, File host) {
@@ -414,7 +425,8 @@ final class Gpu {
         if ((device == Device.PHONE || device == Device.PAD) && drivers.contains(Driver.SYSTEM))
             order.add(new Attempt(Driver.SYSTEM, true, false, appsOnly ? Probe.APPS : Probe.YES));
         // Try the system driver with the 1.3 adapter for Vulkan 1.1/1.2 devices before
-        // settling for lower-tier fallbacks; keep their window server on the CPU.
+        // settling for lower-tier fallbacks. Start with apps only; the probe log says
+        // whether the adapter can bridge ordered attachment access for the compositor.
         if (shim && device == Device.PHONE)
             order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
         for (Driver driver : drivers) {
