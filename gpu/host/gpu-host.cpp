@@ -31,14 +31,20 @@
 // own copy of the surface, and the pages and that copy meet only at a CPU lock of the surface
 // (kSurfaceLock) and at the block's release. No frame is copied to or from the pages.
 //
-// What it does not do yet, and answers kIOReturnUnsupported: pages blocks, the Shared pool and
-// Private blocks, scanouts, batches,
+// Shared pool (RGFX_FEATURE_POOL): the host allocates AHardwareBuffer BLOBs
+// (CPU_READ_OFTEN|CPU_WRITE_OFTEN|GPU_DATA_BUFFER), passes their dma-buf fds and mappings to
+// reims-vgpu (pool_host_memory = 2), answers pool_added/pool_removed from its own pool thread,
+// and forwards each taken block's fd and offset to ikernel to map anywhere in the guest process.
+//
+// What it does not do yet, and answers kIOReturnUnsupported: pages blocks, Private blocks,
+// scanouts, batches,
 // shared textures, surface blocks that are copies (the three-input form), uncached blocks in
 // place, dormant blocks, a surface's seeds. From bit 3 the driver takes shared events, commit
 // ordering and, for cached surfaces, surface ordering.
 //
 // The kext's rules it follows are those of reims-vgpu's guest/kext/src (RgfxAccelerator*.cpp),
 // and it builds that tree's plain headers.
+#include <android/hardware_buffer.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -69,6 +75,7 @@
 #include <ctime>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -87,6 +94,7 @@
 #include "RgfxDeferredAnswers.hpp"
 #include "RgfxFeatures.hpp"
 #include "RgfxIdChunks.hpp"
+#include "RgfxPoolBlocks.hpp"
 #include "RgfxQueuePublish.hpp"
 #include "RgfxRegionSpans.hpp"
 #include "RgfxSharedEventPorts.hpp"
@@ -171,6 +179,7 @@ namespace {
 using namespace idroid;
 
 constexpr int32_t kIOReturnSuccess = 0;
+constexpr int32_t kIOReturnError = static_cast<int32_t>(0xE00002BC);
 constexpr int32_t kIOReturnInternalError = static_cast<int32_t>(0xE00002BC);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xE00002BD);
 constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xE00002BE);
@@ -181,6 +190,7 @@ constexpr int32_t kIOReturnNotOpen = static_cast<int32_t>(0xE00002CD);
 constexpr int32_t kIOReturnTimeout = static_cast<int32_t>(0xE00002D6);
 constexpr int32_t kIOReturnNotReady = static_cast<int32_t>(0xE00002D8);
 constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
+constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xE00002F0);
 
 // The guest's page: a block's granularity, as the arm64 kext's.
 constexpr uint64_t kPage = 0x4000;
@@ -194,6 +204,10 @@ constexpr uint64_t kDisplayBlock = 0x10000;
 // surface block's parts (RgfxSurfaceBlocks.hpp): the span its holders map, the hold room, the
 // runs, one run a surface here.
 constexpr uint64_t kSurfaceRamBase = 0x100000000ull;
+// Pool "physical" range clear of the surface RAM (under ikernel there is no guest physical
+// address space; pool offsets are the only addresses the wire uses).
+constexpr uint64_t kPoolPhysBase = uint64_t{1} << 40;
+constexpr uint64_t kPoolPhysLength = uint64_t{16} << 30;
 constexpr uint64_t kSurfaceSpan = kPage;
 constexpr uint64_t kSurfaceRunsFrom = kSurfaceSpan + RGFX_SURFACE_HOLD_ROOM;
 constexpr uint64_t kSurfaceTotal = kSurfaceRunsFrom + 0x1000;
@@ -219,6 +233,7 @@ bool g_trace = false;  // --trace: a line for each command buffer the GPU comple
 bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's fragment functions
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
+bool g_pool = true;        // --no-pool: withhold the Shared pool kext bit (for A/B)
 
 void say(const char* fmt, ...) {
   va_list ap;
@@ -332,7 +347,8 @@ struct Client {
   bool has_context = false;
   uint32_t context = 0;
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
-  std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
+  std::map<uint64_t, uint64_t> blocks;       // region offset -> bytes
+  std::map<uint64_t, uint64_t> pool_blocks;  // pool offset -> bytes
   std::vector<Queue> queues;
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;
@@ -381,10 +397,17 @@ class Host {
     cb.struct_size = sizeof cb;
     cb.ctx = this;
     cb.raise_interrupt = &Host::raise;
+    cb.pool_add = &Host::on_pool_add;
+    cb.pool_remove = &Host::on_pool_remove;
+    cb.pool_memory_take = &Host::on_pool_memory_take;
+    cb.pool_memory_free = &Host::on_pool_memory_free;
     RvgGraphicsDeviceConfig config = {};
     config.struct_size = sizeof config;
     config.callbacks = &cb;
     config.guest_arch = RVG_GUEST_ARCH_ARM64;
+    config.pool_physical_address = kPoolPhysBase;
+    config.pool_physical_length = kPoolPhysLength;
+    config.pool_host_memory = 2;
     // The display's window, the image reader's: the library draws what is presented into it.
     RvgWindowConfig window = {};
     window.struct_size = sizeof window;
@@ -397,9 +420,17 @@ class Host {
     if (ram_size_) config.memory_map = &ram_map;
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
     if (status != RVG_OK || !device_) {
+      say("no graphics device with Shared pool (status %u); retrying without pool", status);
+      config.pool_physical_address = 0;
+      config.pool_physical_length = 0;
+      config.pool_host_memory = 0;
+      status = rvg_graphics_device_create(&config, &device_);
+    }
+    if (status != RVG_OK || !device_) {
       say("no graphics device (status %u)", status);
       return false;
     }
+    pool_worker_ = std::thread([this] { pool_loop(); });
     region_ = static_cast<volatile uint8_t*>(rvg_graphics_device_region(device_, &size_));
     // The framebuffer driver's start (ReimsGraphics::start): the device checked, reset, its
     // features taken, the control rings' counts taken as they stand, then the driver ready.
@@ -427,9 +458,17 @@ class Host {
     // texture.
     uint32_t carried = RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_COMMIT_ORDER;
     if (surfaces_in_place_) carried |= RGFX_FEATURE_SURFACE_ORDER;
+    uint32_t carried_hi = 0;
+    if (features_ & RGFX_FEATURE_POOL) {
+      carried |= RGFX_FEATURE_MANAGED_BUFFER_SLABS;
+      carried_hi |= static_cast<uint32_t>(RGFX_FEATURE_POOL >> 32);
+      if (features_ & RGFX_FEATURE_POOL_ADDRESSES)
+        carried_hi |= static_cast<uint32_t>(RGFX_FEATURE_POOL_ADDRESSES >> 32);
+    }
     write_reg(RGFX_REG_DRIVER_FEATURES_LO, static_cast<uint32_t>(features_) & carried);
     constexpr uint64_t kCarriedHi = RGFX_FEATURE_PIPELINE_KEYS | RGFX_FEATURE_PIPELINE_ANSWERS;
-    write_reg(RGFX_REG_DRIVER_FEATURES_HI, static_cast<uint32_t>((features_ & kCarriedHi) >> 32));
+    carried_hi |= static_cast<uint32_t>(kCarriedHi >> 32);
+    write_reg(RGFX_REG_DRIVER_FEATURES_HI, static_cast<uint32_t>(features_ >> 32) & carried_hi);
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
@@ -441,6 +480,12 @@ class Host {
              read_reg(RGFX_REG_DRIVER_FEATURES_LO);
     if (taken_ & RGFX_FEATURE_PIPELINE_KEYS)
       shared_pipelines_ = std::make_unique<SharedPipelines>();
+    if (taken_ & RGFX_FEATURE_POOL) {
+      pool_base_ = (static_cast<uint64_t>(read_reg(RGFX_REG_POOL_BASE_HI)) << 32) |
+                   read_reg(RGFX_REG_POOL_BASE_LO);
+      pool_length_ = (static_cast<uint64_t>(read_reg(RGFX_REG_POOL_LENGTH_HI)) << 32) |
+                     read_reg(RGFX_REG_POOL_LENGTH_LO);
+    }
     arm_control();
     region_fd_ = find_region_file();
     if (region_fd_ < 0) {
@@ -466,6 +511,9 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
+    say("pool: %s (%llu MiB at 0x%llx)",
+        (taken_ & RGFX_FEATURE_POOL) && pool_length_ ? "AHB dma-bufs" : "off",
+        (unsigned long long)(pool_length_ >> 20), (unsigned long long)pool_base_);
     perf_.apply_placement();
     return true;
   }
@@ -511,6 +559,7 @@ class Host {
       gpulink::Reply rp = {};
       struct_out.clear();
       int pass_fd = -1;
+      bool close_pass_fd = false;
       switch (rq.op) {
         case gpulink::kHello: {
           Record r = {};
@@ -522,6 +571,7 @@ class Host {
           r.features_ext = features_ext_;
           r.device_info_size = sizeof(RgfxDeviceInfo);
           r.video_caps_size = sizeof(RgfxVideoCaps);
+          r.reserved = (taken_ & RGFX_FEATURE_POOL) && pool_length_ ? gpulink::kHelloPoolBlocks : 0;
           struct_out.resize(sizeof r + r.device_info_size + r.video_caps_size);
           memcpy(struct_out.data(), &r, sizeof r);
           memcpy(struct_out.data() + sizeof r, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET,
@@ -630,7 +680,8 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out);
+          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out,
+                           &pass_fd, &close_pass_fd);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
@@ -639,7 +690,9 @@ class Host {
           rp.result = kIOReturnUnsupported;
       }
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
-      if (!send_packet(fd, rp, struct_out, pass_fd)) break;
+      const bool sent = send_packet(fd, rp, struct_out, pass_fd);
+      if (close_pass_fd && pass_fd >= 0) close(pass_fd);
+      if (!sent) break;
     }
     if (peer) {
       {
@@ -1391,11 +1444,13 @@ class Host {
   void close_context(Client& c) {
     std::vector<Queue> queues;
     std::map<uint64_t, uint64_t> blocks;
+    std::map<uint64_t, uint64_t> pool_blocks;
     bool had;
     {
       std::lock_guard<std::mutex> hold(lock_);
       queues.swap(c.queues);
       blocks.swap(c.blocks);
+      pool_blocks.swap(c.pool_blocks);
       if (!queues.empty()) queues_changed_.notify_all();
       had = c.has_context;
     }
@@ -1407,6 +1462,7 @@ class Host {
       destroy.obj_id = q.create.obj_id;
       post(bytes_of(destroy));
     }
+    for (const auto& [offset, length] : pool_blocks) give_pool_block(c.context, offset, length);
     RgfxContextClose close = {};
     close.header.type = RGFX_CMD_CONTEXT_CLOSE;
     close.context = c.context;
@@ -1529,14 +1585,15 @@ class Host {
   }
 
   int32_t call(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
-               const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+               const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
+               int* pass_fd, bool* close_pass_fd) {
     {
       std::lock_guard<std::mutex> hold(lock_);
       if (c.closed) return kIOReturnNotOpen;
       c.calls++;
     }
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out);
+    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out, pass_fd, close_pass_fd);
     const uint64_t took =
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
@@ -1587,7 +1644,8 @@ class Host {
   }
 
   int32_t dispatch(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
-                   const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+                   const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out,
+                   int* pass_fd, bool* close_pass_fd) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
@@ -1602,9 +1660,11 @@ class Host {
     };
     if (rq.op != gpulink::kMethod) return event_call(c, rq, rp, gone);
     switch (rq.selector) {
-      case kRgfxAccelMethodFeatures:
+      case kRgfxAccelMethodFeatures: {
         if (n_in != 0 || n_out != 3) return kIOReturnBadArgument;
+        const bool offer_pool = (taken_ & RGFX_FEATURE_POOL) && pool_length_ != 0 && pool_enabled();
         out[0] = word;
+        if (!offer_pool) out[0] &= ~(uint64_t{RGFX_FEATURE_POOL} | RGFX_FEATURE_POOL_ADDRESSES);
         // surface_block only accepts cached blocks. Tell the bundle to check their rows
         // against the cache's copy alignment. A linear texture's stricter alignment sends
         // Safari tiles to private copies that the compositor cannot share with WebKit.
@@ -1612,9 +1672,14 @@ class Host {
         out[1] = kRgfxKextFeatureZeroedBlocks | kRgfxKextFeatureContextSpan | batch_features_ |
                  kRgfxKextFeatureDeferredAnswers |
                  (taken_ & RGFX_FEATURE_PIPELINE_KEYS ? uint64_t{kRgfxKextFeatureSharedPipelines} : 0) |
-                 (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0);
+                 (taken_ & RGFX_FEATURE_SHARED_EVENT_NAMES ? uint64_t{kRgfxKextFeatureSharedEvents} : 0) |
+                 (offer_pool ? uint64_t{kRgfxKextFeaturePool} : 0) |
+                 (offer_pool && (taken_ & RGFX_FEATURE_POOL_ADDRESSES)
+                      ? uint64_t{kRgfxKextFeaturePoolAddresses}
+                      : 0);
         out[2] = kRgfxSelectorMap;
         return kIOReturnSuccess;
+      }
       case kRgfxAccelMethodDeviceInfo: {
         const uint64_t all = sizeof(RgfxDeviceInfo) + sizeof(RgfxVideoCaps);
         if (n_in != 0 || rq.struct_in_size != 0 ||
@@ -2229,6 +2294,96 @@ class Host {
         // Writers wait on queues_changed_. Preserve the incidental wakes that let surface_block
         // notice a disconnect and surfaces_release_unheld notice a new holder while syncing.
         if (surface_retire_waiters_) surface_changed_.notify_all();
+        return kIOReturnSuccess;
+      }
+      case kRgfxAccelMethodPoolTake: {
+        if (n_in != 1 || (n_out != 3 && n_out != 4)) return kIOReturnBadArgument;
+        if (!(taken_ & RGFX_FEATURE_POOL) || pool_length_ == 0) return kIOReturnUnsupported;
+        if (!rgfxPoolTakeLength(in[0])) return kIOReturnBadArgument;
+        uint32_t ctx = 0;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (!c.has_context) return kIOReturnBadArgument;
+          ctx = c.context;
+        }
+        RgfxPoolTake take = {};
+        take.header.type = RGFX_CMD_POOL_TAKE;
+        take.context = ctx;
+        take.length = in[0];
+        std::vector<uint8_t> reply;
+        // No deadline, as RgfxAccelerator::takePoolBlock: waits while the pool grows and zeroes.
+        const int32_t pr = post(bytes_of(take), RGFX_EVT_POOL_BLOCK, &reply, nullptr, gone);
+        if (pr != kIOReturnSuccess) return pr;
+        if (!rgfxPoolAnswerWhole(static_cast<uint32_t>(reply.size()))) {
+          say("context %u pool take %#llx: short answer (%zu bytes)", ctx,
+              (unsigned long long)in[0], reply.size());
+          return kIOReturnInternalError;
+        }
+        RgfxPoolBlock answer = {};
+        memcpy(&answer, reply.data(), std::min(sizeof answer, reply.size()));
+        switch (answer.status) {
+          case RGFX_STATUS_OK:
+            break;
+          case RGFX_STATUS_REFUSED:
+            return kIOReturnNoMemory;
+          case RGFX_STATUS_INVALID_ARGUMENT:
+            return kIOReturnBadArgument;
+          default:
+            say("context %u pool take %#llx: status %u", ctx, (unsigned long long)in[0],
+                answer.status);
+            return kIOReturnError;
+        }
+        if (!rgfxPoolAnswerFits(pool_length_, in[0], answer.pool_offset, answer.length)) {
+          say("context %u pool take %#llx: answered %#llx at %#llx of pool %#llx", ctx,
+              (unsigned long long)in[0], (unsigned long long)answer.length,
+              (unsigned long long)answer.pool_offset, (unsigned long long)pool_length_);
+          return kIOReturnInternalError;
+        }
+        int block_fd = -1;
+        uint64_t fd_offset = 0;
+        if (!find_pool_piece(pool_base_ + answer.pool_offset, answer.length, &block_fd,
+                             &fd_offset)) {
+          say("context %u pool take: no piece for phys %#llx len %#llx", ctx,
+              (unsigned long long)(pool_base_ + answer.pool_offset),
+              (unsigned long long)answer.length);
+          give_pool_block(ctx, answer.pool_offset, answer.length);
+          return kIOReturnInternalError;
+        }
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (c.closed || !c.has_context) {
+            close(block_fd);
+            give_pool_block(ctx, answer.pool_offset, answer.length);
+            return kIOReturnNotOpen;
+          }
+          c.pool_blocks[answer.pool_offset] = answer.length;
+        }
+        rp.pool_offset = answer.pool_offset;
+        rp.pool_map_offset = fd_offset;
+        rp.pool_map_size = answer.length;
+        *pass_fd = block_fd;
+        *close_pass_fd = true;
+        out[0] = 0;  // ikernel fills with mapped guest VA
+        out[1] = answer.pool_offset;
+        out[2] = answer.length;
+        if (n_out == 4)
+          out[3] = (taken_ & RGFX_FEATURE_POOL_ADDRESSES) ? answer.gpu_address : 0;
+        return kIOReturnSuccess;
+      }
+      case kRgfxAccelMethodPoolGive: {
+        if (n_in != 1 || n_out != 0) return kIOReturnBadArgument;
+        uint32_t ctx = 0;
+        uint64_t length = 0;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (!c.has_context) return kIOReturnBadArgument;
+          auto it = c.pool_blocks.find(in[0]);
+          if (it == c.pool_blocks.end()) return kIOReturnNotFound;
+          ctx = c.context;
+          length = it->second;
+          c.pool_blocks.erase(it);
+        }
+        give_pool_block(ctx, in[0], length);
         return kIOReturnSuccess;
       }
       default:
@@ -3629,6 +3784,233 @@ class Host {
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
   GpuPerf perf_{say};
   PeerWatcher peers_;
+  // ---- Shared pool (AHardwareBuffer BLOB dma-bufs) ------------------------------------------
+
+  static bool pool_enabled() {
+    if (!g_pool) return false;
+    if (access("no-pool", F_OK) == 0 || access("../no-pool", F_OK) == 0) return false;
+    for (const char* p : {"pool-ab", "../pool-ab"}) {
+      int fd = open(p, O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        char ch = 0;
+        const ssize_t n = read(fd, &ch, 1);
+        close(fd);
+        if (n == 1 && ch == '0') return false;
+        break;
+      }
+    }
+    return true;
+  }
+
+  void give_pool_block(uint32_t ctx, uint64_t offset, uint64_t length) {
+    RgfxPoolGive give = {};
+    give.header.type = RGFX_CMD_POOL_GIVE;
+    give.context = ctx;
+    give.pool_offset = offset;
+    give.length = length;
+    post(bytes_of(give));
+  }
+
+  bool find_pool_piece(uint64_t phys, uint64_t length, int* dup_fd, uint64_t* fd_offset) {
+    std::lock_guard<std::mutex> hold(pool_lock_);
+    auto it = pool_pieces_.upper_bound(phys);
+    if (it == pool_pieces_.begin()) return false;
+    --it;
+    const PoolPiece& p = it->second;
+    if (phys < p.physical_address) return false;
+    const uint64_t within = phys - p.physical_address;
+    if (within > p.length || length > p.length - within) return false;
+    int fd = fcntl(p.fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return false;
+    *dup_fd = fd;
+    *fd_offset = p.fd_offset + within;
+    return true;
+  }
+
+  static bool on_pool_memory_take(void* ctx, uint64_t length, int32_t* out_fd,
+                                  void** out_host_address, uint64_t* out_token) {
+    return static_cast<Host*>(ctx)->pool_memory_take(length, out_fd, out_host_address, out_token);
+  }
+
+  static void on_pool_memory_free(void* ctx, uint64_t token) {
+    static_cast<Host*>(ctx)->pool_memory_free(token);
+  }
+
+  static void on_pool_add(void* ctx, uint64_t physical_address, void* host_address,
+                          uint64_t length) {
+    static_cast<Host*>(ctx)->pool_add(physical_address, host_address, length);
+  }
+
+  static void on_pool_remove(void* ctx, uint64_t physical_address, uint64_t length) {
+    static_cast<Host*>(ctx)->pool_remove(physical_address, length);
+  }
+
+  bool pool_memory_take(uint64_t length, int32_t* out_fd, void** out_host_address,
+                        uint64_t* out_token) {
+    if (length == 0 || length > UINT32_MAX) return false;
+    AHardwareBuffer_Desc d = {};
+    d.width = static_cast<uint32_t>(length);
+    d.height = 1;
+    d.layers = 1;
+    d.format = AHARDWAREBUFFER_FORMAT_BLOB;
+    d.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+              AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+    AHardwareBuffer* ahb = nullptr;
+    if (AHardwareBuffer_allocate(&d, &ahb) != 0 || !ahb) {
+      say("pool: AHardwareBuffer_allocate(%llu) failed", (unsigned long long)length);
+      return false;
+    }
+    int sv[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+      AHardwareBuffer_release(ahb);
+      return false;
+    }
+    if (AHardwareBuffer_sendHandleToUnixSocket(ahb, sv[0]) != 0) {
+      close(sv[0]);
+      close(sv[1]);
+      AHardwareBuffer_release(ahb);
+      return false;
+    }
+    char data[4096];
+    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof(int) * 16)];
+    iovec iov = {data, sizeof data};
+    msghdr mh = {};
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = ctl;
+    mh.msg_controllen = sizeof ctl;
+    ssize_t n;
+    do n = recvmsg(sv[1], &mh, MSG_CMSG_CLOEXEC);
+    while (n < 0 && errno == EINTR);
+    close(sv[0]);
+    close(sv[1]);
+    int fds[16];
+    int nf = 0;
+    if (n >= 0) {
+      for (cmsghdr* c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+          int count = static_cast<int>((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+          for (int i = 0; i < count; ++i) {
+            int got = -1;
+            memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof got);
+            if (nf < 16) fds[nf++] = got;
+            else if (got >= 0) close(got);
+          }
+        }
+      }
+    }
+    for (int i = 1; i < nf; ++i) {
+      if (fds[i] >= 0) close(fds[i]);
+    }
+    if (nf == 0 || fds[0] < 0) {
+      AHardwareBuffer_release(ahb);
+      return false;
+    }
+    int data_fd = fds[0];
+    void* host_addr = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, data_fd, 0);
+    if (host_addr == MAP_FAILED) {
+      close(data_fd);
+      AHardwareBuffer_release(ahb);
+      return false;
+    }
+    int lib_fd = fcntl(data_fd, F_DUPFD_CLOEXEC, 0);
+    if (lib_fd < 0) {
+      munmap(host_addr, length);
+      close(data_fd);
+      AHardwareBuffer_release(ahb);
+      return false;
+    }
+    uint64_t token = 0;
+    {
+      std::lock_guard<std::mutex> hold(pool_lock_);
+      token = ++pool_next_token_;
+      pool_allocs_[token] = PoolAlloc{ahb, data_fd, host_addr, length};
+    }
+    *out_fd = lib_fd;
+    *out_host_address = host_addr;
+    *out_token = token;
+    return true;
+  }
+
+  void pool_memory_free(uint64_t token) {
+    PoolAlloc a = {};
+    {
+      std::lock_guard<std::mutex> hold(pool_lock_);
+      auto it = pool_allocs_.find(token);
+      if (it == pool_allocs_.end()) return;
+      a = it->second;
+      pool_allocs_.erase(it);
+    }
+    if (a.host_address) munmap(a.host_address, a.length);
+    if (a.fd >= 0) close(a.fd);
+    if (a.ahb) AHardwareBuffer_release(a.ahb);
+  }
+
+  void pool_add(uint64_t physical_address, void* host_address, uint64_t length) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(host_address);
+    std::lock_guard<std::mutex> hold(pool_lock_);
+    for (const auto& [tok, a] : pool_allocs_) {
+      const uintptr_t base = reinterpret_cast<uintptr_t>(a.host_address);
+      if (addr >= base && addr - base <= a.length && length <= a.length - (addr - base)) {
+        pool_pieces_[physical_address] =
+            PoolPiece{physical_address, length, a.fd, static_cast<uint64_t>(addr - base)};
+        break;
+      }
+    }
+    pool_queue_.push_back({true, physical_address});
+    pool_cv_.notify_one();
+  }
+
+  void pool_remove(uint64_t physical_address, uint64_t /*length*/) {
+    std::lock_guard<std::mutex> hold(pool_lock_);
+    pool_pieces_.erase(physical_address);
+    pool_queue_.push_back({false, physical_address});
+    pool_cv_.notify_one();
+  }
+
+  void pool_loop() {
+    pthread_setname_np(pthread_self(), "pool-host");
+    for (;;) {
+      PoolEvent ev = {};
+      {
+        std::unique_lock<std::mutex> hold(pool_lock_);
+        pool_cv_.wait(hold, [&] { return pool_stop_ || !pool_queue_.empty(); });
+        if (pool_stop_ && pool_queue_.empty()) return;
+        ev = pool_queue_.front();
+        pool_queue_.pop_front();
+      }
+      if (ev.is_add) rvg_graphics_device_pool_added(device_, ev.physical_address);
+      else rvg_graphics_device_pool_removed(device_, ev.physical_address);
+    }
+  }
+
+  struct PoolAlloc {
+    AHardwareBuffer* ahb = nullptr;
+    int fd = -1;
+    void* host_address = nullptr;
+    uint64_t length = 0;
+  };
+  struct PoolPiece {
+    uint64_t physical_address = 0;
+    uint64_t length = 0;
+    int fd = -1;
+    uint64_t fd_offset = 0;
+  };
+  struct PoolEvent {
+    bool is_add = false;
+    uint64_t physical_address = 0;
+  };
+
+  uint64_t pool_base_ = 0;
+  uint64_t pool_length_ = 0;
+  std::mutex pool_lock_;
+  std::condition_variable pool_cv_;
+  bool pool_stop_ = false;
+  uint64_t pool_next_token_ = 0;
+  std::unordered_map<uint64_t, PoolAlloc> pool_allocs_;
+  std::map<uint64_t, PoolPiece> pool_pieces_;
+  std::deque<PoolEvent> pool_queue_;
+  std::thread pool_worker_;
 };
 
 }  // namespace
@@ -3766,6 +4148,8 @@ int main(int argc, char** argv) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
       g_frame_hint = false;
+    } else if (!strcmp(argv[arg], "--no-pool")) {
+      g_pool = false;
     } else {
       break;
     }
