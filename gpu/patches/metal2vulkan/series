@@ -41,4 +41,8 @@ Runtime-expose-writable-vertex-fragment-buffer-slot-.patch
 Allow-unordered-in-place-shader-blends-on-RGB10A8_2P.patch
 A-nearest-pixel-sampler-s-run-time-offset-moves-its-.patch
 A-declared-heap-that-no-command-reaches-by-address-i.patch
+Raster-order-groups-unordered-where-a-small-floor-ho.patch
+BGR10_XR-blends-the-shader-s-way-where-dual-source-b.patch
+Keep-the-ordered-input-variant-where-the-bare-one-ne.patch
+BGRA10_XR-blends-the-shader-s-way-where-dual-source-.patch
 Refresh-the-runtime-fingerprint-API-and-shader-table.patch

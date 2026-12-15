@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Catalin Stochita <stochitacatalin@gmail.com>
+Date: Tue, 15 Dec 2026 18:30:20 +0200
+Subject: [PATCH] BGRA10_XR blends the shader's way where dual-source blending
+ is missing
+
+A BGRA10_XR attachment's image holds the UNORM codes of Metal's bits (R16G16B16A16_UNORM, blue and red exchanged), and a blend Vulkan's fixed function cannot do on the codes alone reads a second output (SRC1_COLOR, SRC1_ALPHA), which needs dualSrcBlend. On a device without it (ARM's Mali-G78) Core Animation's glass_background_r_lph was refused on every boot (DualSourceBlending at attachment format 552), and backboardd aborted.
+
+As BGR10_XR already does, the fragment function now blends such an attachment itself where the blend is not covered otherwise: it reads the destination through the in-place input, exchanged back to Metal's order, decodes it, evaluates Metal's RGB equation and, since BGRA10_XR stores its alpha, Metal's alpha equation in lane 3 (mapping SourceAlphaSaturated to One per Metal's alpha-lane rule), and writes the codes, exchanged again. An alpha factor the shader does not evaluate (the blend color) keeps the blend out.
+
+The runtime keeps the in-place variant alone where the bare one is refused for DualSourceBlending on BGRA10_XR too. SEMANTICS_VERSION bumps.
+
+Upstream-Status: Pending
+Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/render.rs     | 18 +++++--
+ crates/metal2vulkan/src/cache/mod.rs          |  2 +-
+ .../lower/stage_io/extended_unorm_color.rs    | 48 +++++++++++++++++--
+ .../src/pipeline/extended_blend.rs            | 26 +++++++---
+ .../src/pipeline/extended_blend/tests.rs      | 31 ++++++++++++
+ .../tests/engine_extended_range/targets.rs    | 43 +++++++++++++++++
+ 6 files changed, 152 insertions(+), 16 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 6ed02a869aa955069f921407ece1928ce63125c1..5d475f6a11103cde260b4377ccaf101c63959113 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2434,8 +2434,9 @@ fn is_in_place_only_refusal(error: &Error) -> bool {
+             ))
+ }
+ 
+-// The ordered input variant already linked. Without that input, BGR10_XR
+-// falls back to fixed-function blending at link time and may need SRC1_COLOR.
++// The ordered input variant already linked. Without that input, BGR10_XR and
++// BGRA10_XR fall back to fixed-function blending at link time and may need a
++// second output (SRC1_COLOR, SRC1_ALPHA).
+ // Keep the ordered variant alone, just as for an input-only lowering.
+ fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
+     use metal2vulkan::device::VkFeature;
+@@ -2443,13 +2444,18 @@ fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
+     let metal2vulkan::error::Error::Unsupported(u) = error else {
+         return false;
+     };
+-    u.attachment_format == Some(metal2vulkan::metal::PixelFormat::BGR10XR)
++    use metal2vulkan::metal::PixelFormat;
++    let extended = matches!(
++        u.attachment_format,
++        Some(PixelFormat::BGR10XR | PixelFormat::BGRA10XR)
++    );
++    extended
+         && u.feature == Feature::DualSourceBlending
+         && u.needs == Needs::AnyOf(vec![vec![Capability::Feature(VkFeature::DualSrcBlend)]])
+ }
+ 
+ #[test]
+-fn bare_dual_source_is_specific_to_bgr10() {
++fn bare_dual_source_is_specific_to_the_extended_range_unorm_formats() {
+     use metal2vulkan::device::VkFeature;
+     use metal2vulkan::error::{Capability, Feature, Unsupported};
+     use metal2vulkan::metal::PixelFormat;
+@@ -2458,8 +2464,10 @@ fn bare_dual_source_is_specific_to_bgr10() {
+         Capability::Feature(VkFeature::DualSrcBlend),
+     );
+     assert!(!bare_needs_dual_source(&refusal.clone().into()));
+-    refusal.attachment_format = Some(PixelFormat::BGRA10XR);
++    refusal.attachment_format = Some(PixelFormat::RGBA16Float);
+     assert!(!bare_needs_dual_source(&refusal.clone().into()));
++    refusal.attachment_format = Some(PixelFormat::BGRA10XR);
++    assert!(bare_needs_dual_source(&refusal.clone().into()));
+     refusal.attachment_format = Some(PixelFormat::BGR10XR);
+     assert!(bare_needs_dual_source(&refusal.clone().into()));
+     refusal.feature = Feature::Format;
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index e1b0f9fcf2c66e430db21e16f74f3ebb18f7031d..6b8e6a4112fc5ec07073d6d473173cdf99a0f333 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2479;
++pub const SEMANTICS_VERSION: u32 = 2480;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index dfc4aac96f2cc54b0e9bf5c0600e5cd53d230f04..8555fde64b5019e1b25442dfe69f0cb15adef1f2 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -240,6 +240,12 @@ pub(super) fn encode(
+         };
+         let raw_dst = crate::lower::fragment::input::texel(cx, fb, color)?;
+         let dst = crate::lower::texture::extended_unorm::fetched(fb, sb.fields, raw_dst)?;
++        // `BGRA10_XR`'s image holds Metal's blue and red exchanged: the destination in Metal's
++        // order, as the source is.
++        let dst = match four {
++            true => fb.vector_shuffle(dst, dst, &[2, 1, 0, 3])?,
++            false => dst,
++        };
+         let dst = match sb.plane_input {
+             Some(slot) => {
+                 let byte = crate::lower::fragment::input::texel(cx, fb, slot)?;
+@@ -254,6 +260,25 @@ pub(super) fn encode(
+         };
+         let dst = clamped(fb, dst)?;
+         let result = shader_blend_rgb(fb, b, v, dst)?;
++        // `BGRA10_XR` stores its alpha: Metal's alpha equation over lane 3, whose color factors
++        // read the alphas there (an alpha term's source color is the source's alpha), and whose
++        // `SourceAlphaSaturated` factor is 1 (Metal's alpha-lane rule).
++        let result = match four {
++            true => {
++                let alpha_factor = |f| match f {
++                    BlendFactor::SourceAlphaSaturated => BlendFactor::One,
++                    other => other,
++                };
++                let equation = (
++                    b.alpha_operation,
++                    alpha_factor(b.source_alpha),
++                    alpha_factor(b.destination_alpha),
++                );
++                let alpha = shader_blend(fb, equation, v, dst)?;
++                fb.vector_shuffle(result, alpha, &[0, 1, 2, 7])?
++            }
++            false => result,
++        };
+         let codes = write_codes(fb, CODES, result)?;
+         let ft = vec4(fb)?;
+         let codes = fb.convert(ConvOp::ConvertUToF, codes, ft)?;
+@@ -263,6 +288,9 @@ pub(super) fn encode(
+         let fields = fb.binary(BinOp::FAdd, fields, offset)?;
+         let k = per_lane_f(fb, [1.0 / max; 4])?;
+         let fractions = fb.binary(BinOp::FMul, fields, k)?;
++        if four {
++            return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
++        }
+         let alpha_val = match e.plane.is_some() {
+             true => per_lane_f(fb, [0.0; 4])?,
+             false => per_lane_f(fb, [1.0; 4])?,
+@@ -449,15 +477,27 @@ fn shader_blend_rgb(
+     src: Value,
+     dst: Value,
+ ) -> BResult<Value> {
+-    match b.rgb_operation {
++    let equation = (b.rgb_operation, b.source_rgb, b.destination_rgb);
++    shader_blend(fb, equation, src, dst)
++}
++
++/// Metal's blend equation `(op, source factor, destination factor)` in every lane, for clamped
++/// source `src` and decoded destination `dst`.
++fn shader_blend(
++    fb: &mut FunctionBuilder<'_>,
++    (op, source, destination): (BlendOperation, BlendFactor, BlendFactor),
++    src: Value,
++    dst: Value,
++) -> BResult<Value> {
++    match op {
+         BlendOperation::Min => fb.glsl(GlslOp::FMin, &[src, dst]),
+         BlendOperation::Max => fb.glsl(GlslOp::FMax, &[src, dst]),
+         BlendOperation::Add | BlendOperation::Subtract | BlendOperation::ReverseSubtract => {
+-            let fs = shader_factor(fb, b.source_rgb, src, dst)?;
+-            let fd = shader_factor(fb, b.destination_rgb, src, dst)?;
++            let fs = shader_factor(fb, source, src, dst)?;
++            let fd = shader_factor(fb, destination, src, dst)?;
+             let s = fb.binary(BinOp::FMul, fs, src)?;
+             let d = fb.binary(BinOp::FMul, fd, dst)?;
+-            match b.rgb_operation {
++            match op {
+                 BlendOperation::Add => fb.binary(BinOp::FAdd, s, d),
+                 BlendOperation::Subtract => fb.binary(BinOp::FSub, s, d),
+                 BlendOperation::ReverseSubtract => fb.binary(BinOp::FSub, d, s),
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+index 3fbef24c7c4b0dc806b03c7ffed9c6e855068660..89fbe7d74ead0c228d02595183fbde0bf4457662 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+@@ -374,23 +374,37 @@ fn shader_blend_factor(f: BlendFactor) -> bool {
+ }
+ 
+ /// Whether an attachment of `pf` (`RGB10A8_2P_XR10` or `BGR10_XR`, whose image holds identity
+-/// RGB channels in `A2R10G10B10_UNORM_PACK32` and is readable in place through its input
+-/// attachment) can evaluate Metal's RGB blend `b` in the fragment shader when fixed-function
+-/// Vulkan blending on `p` does not cover it (`!covered_on(pf, b, first_alpha, p)`: not at all,
+-/// or only through a second output a device without `dualSrcBlend` cannot read). This includes
+-/// two-plane multiply. Its alpha plane still blends natively through [`plane_blend`].
++/// RGB channels in `A2R10G10B10_UNORM_PACK32`, or `BGRA10_XR`, whose `R16G16B16A16_UNORM` image
++/// holds blue and red exchanged and its alpha, which the shader blends by Metal's alpha equation;
++/// each readable in place through its input attachment) can evaluate Metal's blend `b` in the
++/// fragment shader when fixed-function Vulkan blending on `p` does not cover it
++/// (`!covered_on(pf, b, first_alpha, p)`: not at all, or only through a second output a device
++/// without `dualSrcBlend` cannot read). This includes two-plane multiply. Its alpha plane still
++/// blends natively through [`plane_blend`].
+ pub(crate) fn shader_blend_supported(
+     pf: PixelFormat,
+     b: &ExtendedUnormBlend,
+     first_alpha: bool,
+     p: &DeviceProfile,
+ ) -> bool {
+-    if !matches!(pf, PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR) {
++    if !matches!(
++        pf,
++        PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR | PixelFormat::BGRA10XR
++    ) {
+         return false;
+     }
+     if covered_on(pf, b, first_alpha, p) {
+         return false;
+     }
++    // `BGRA10_XR` stores its alpha, which the shader blends by Metal's alpha equation.
++    let alpha_factors =
++        shader_blend_factor(b.source_alpha) && shader_blend_factor(b.destination_alpha);
++    if four(pf)
++        && (b.alpha_operation == BlendOperation::Unspecialized
++            || (weighs(b.alpha_operation) && !alpha_factors))
++    {
++        return false;
++    }
+     if b.rgb_operation == BlendOperation::Unspecialized {
+         return false;
+     }
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+index c8c201979934a0609f151edd24ce445a1a38f083..290e9111f2220f8ba0386db4a0ab210afb57a08b 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend/tests.rs
+@@ -512,3 +512,34 @@ fn a_blend_covered_but_for_dual_source_blending_takes_the_shader_s_blend() {
+     assert!(covered_on(pf, &over, true, &without));
+     assert!(!shader_blend_supported(pf, &over, true, &without));
+ }
++
++/// `BGRA10_XR`'s source-over, whose destination factors Vulkan reads from a second output, takes
++/// the shader's blend on a device without `dualSrcBlend`, Vulkan's on one with it; an alpha factor
++/// the shader does not evaluate (the blend color) keeps it out.
++#[test]
++fn bgra10_xr_source_over_takes_the_shader_s_blend_without_dual_source_blending() {
++    use BlendFactor as F;
++    use BlendOperation as O;
++    let p = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
++    let mut without = p.clone();
++    without.edit(|f| f.fragment.dual_src_blend = false);
++    let mut a = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
++    a.blending_enabled = true;
++    a.source_rgb_blend_factor = F::One;
++    a.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
++    a.rgb_blend_operation = O::Add;
++    a.source_alpha_blend_factor = F::One;
++    a.destination_alpha_blend_factor = F::OneMinusSourceAlpha;
++    a.alpha_blend_operation = O::Add;
++    let pf = PixelFormat::BGRA10XR;
++    let b = ExtendedUnormBlend::of(&a);
++    assert!(covered(pf, &b, &p));
++    assert!(covered_on(pf, &b, false, &p));
++    assert!(!shader_blend_supported(pf, &b, false, &p));
++    assert!(!covered_on(pf, &b, false, &without));
++    assert!(shader_blend_supported(pf, &b, false, &without));
++
++    a.destination_alpha_blend_factor = F::BlendAlpha;
++    let constant = ExtendedUnormBlend::of(&a);
++    assert!(!shader_blend_supported(pf, &constant, false, &without));
++}
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+index 85035e4d6641593d79547552c620a37005e751f6..463ed3069c45649a47d8db210cc8254b4d07a005 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range/targets.rs
+@@ -1856,3 +1856,46 @@ fn tile_image_source_in_reads_both_planes_without_subpass_descriptors() {
+     inputs.input_attachments.remove(&2);
+     assert!(compile_with(&bc, "rt6_fill_rgba16float", p, &inputs).is_err());
+ }
++
++/// On a device without `dualSrcBlend`, `BGRA10_XR` lowers its blend in the shader and follows
++/// Metal's alpha-lane rule: `SourceAlphaSaturated` evaluates to `1` in the alpha equation rather
++/// than `min(src.a, 1 - dst.a)`.
++#[test]
++fn bgra10_xr_shader_blend_source_alpha_saturated_uses_one_in_alpha_lane() {
++    use crate::device::{Device, VkFeature};
++    use crate::metal::{BlendFactor, BlendOperation};
++
++    let Some(bc) = fixture() else { return };
++    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
++    desc.features.remove(&VkFeature::DualSrcBlend);
++    let device = Device::from_queries(desc).expect("no-dual-src device");
++    let p = device.profile();
++
++    let lower_alpha = |alpha_factor: BlendFactor| {
++        let mut r = RenderLinkInputs::new();
++        let mut c = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
++        c.blending_enabled = true;
++        c.source_rgb_blend_factor = BlendFactor::One;
++        c.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
++        c.rgb_blend_operation = BlendOperation::Add;
++        c.source_alpha_blend_factor = alpha_factor;
++        c.destination_alpha_blend_factor = BlendFactor::Zero;
++        c.alpha_blend_operation = BlendOperation::Add;
++        r.color_attachments[0] = Some(c);
++        let mut inputs = fragment_inputs(&r, p);
++        inputs.input_attachments =
++            crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
++        let v = compile(&bc, "rt6_fill_vertex", p).expect("vertex");
++        let f = compile_with(&bc, "rt6_fill_rgba16float", p, &inputs).expect("bgra10 shader blend");
++        let linked = link(&[&v, &f], &render(&r), p).expect("link");
++        let colors = &linked.graphics.as_ref().unwrap().color_attachments;
++        assert!(colors[0].unwrap().blend.is_none());
++        let words = relocate(&f, &linked.table).expect("relocate");
++        check_words_valid(&words, &f.requirements, p).expect("valid SPIR-V");
++        words
++    };
++
++    let sat = lower_alpha(BlendFactor::SourceAlphaSaturated);
++    let one = lower_alpha(BlendFactor::One);
++    assert_eq!(sat, one, "SourceAlphaSaturated in alpha lane must lower identically to One");
++}
