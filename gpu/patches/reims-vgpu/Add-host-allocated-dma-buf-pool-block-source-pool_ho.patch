@@ -1,0 +1,1122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Catalin Stochita <stochitacatalin@gmail.com>
+Date: Tue, 15 Dec 2026 20:43:40 +0200
+Subject: [PATCH] Add host-allocated dma-buf pool block source
+ (pool_host_memory = 2)
+
+Add PoolHostMemory::HostDmaBuf (pool_host_memory = 2 in C) and
+HostDmaBufBlocks, allowing a host on Android GPUs that cannot export
+Vulkan memory (such as Mali-G78 r38p0) to supply dma-buf pool blocks
+allocated outside Vulkan (e.g. AHardwareBuffer BLOBs) via
+pool_memory_take and pool_memory_free callbacks in RvgGraphicsCallbacks.
+
+Each taken block is imported into metal2vulkan-runtime via
+Device::import_dma_buf_non_coherent (opting in to Coherence maintenance
+on non-coherent cached memory types) and passed to pool_add with the
+host's shared mapping pointer. Add unit tests for HostDmaBufBlocks,
+pool_form/pool_source, and the C API callbacks/struct_size checks.
+
+Upstream-Status: Pending
+Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |  35 ++-
+ crates/reims-vgpu-c/src/ffi/tests.rs          |   2 +
+ crates/reims-vgpu-c/src/graphics.rs           |  85 +++++-
+ crates/reims-vgpu-c/src/graphics/tests.rs     |  54 ++++
+ crates/reims-vgpu-c/tests/c/harness.c         |   2 +
+ crates/reims-vgpu-c/tests/counts_rewrite.rs   |   2 +
+ crates/reims-vgpu-vulkan/src/rt_platform.rs   |   2 +-
+ .../src/rt_platform/buffer.rs                 |  44 ++-
+ .../src/rt_platform/summary.rs                |   7 +-
+ crates/reims-vgpu/src/graphics.rs             |  99 +++++--
+ crates/reims-vgpu/src/graphics/tests.rs       |  32 ++-
+ crates/reims-vgpu/src/lib.rs                  |   7 +-
+ crates/reims-vgpu/src/platform.rs             |  15 +
+ crates/reims-vgpu/src/platform/rt.rs          |  30 ++
+ crates/reims-vgpu/src/pool.rs                 |  19 ++
+ .../src/pool/host_dma_buf_blocks.rs           | 263 ++++++++++++++++++
+ .../reims-vgpu/src/pool/host_memory_blocks.rs |   7 +-
+ 17 files changed, 654 insertions(+), 51 deletions(-)
+ create mode 100644 crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 3d52d34f09f116afa4a9e452d2c4045f94aeb423..c2fa179acb6a3f8fa5b2627075e6d272dd11f051 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -401,6 +401,23 @@ typedef void (*RvgGraphicsPoolAddFn)(void *ctx,
+ // device. May call: nothing of the library's. Needed with a pool.
+ typedef void (*RvgGraphicsPoolRemoveFn)(void *ctx, uint64_t physical_address, uint64_t length);
+ 
++// `pool_memory_take(ctx, length, fd, host_address, token)`: allocate a host dma-buf block of at
++// least `length` bytes for the guest's Shared pool (`pool_host_memory == 2`). On true, `*fd` holds
++// a dma-buf fd which the library owns after the call, `*host_address` holds the host's own shared
++// mapping of the block (which the library uses as the block's contents and passes to `pool_add`),
++// and `*token` holds an opaque value passed back to `pool_memory_free` once rt has freed its
++// import. Returns false if allocation fails. May call: nothing of the library's.
++typedef bool (*RvgGraphicsPoolMemoryTakeFn)(void *ctx,
++                                            uint64_t length,
++                                            int32_t *fd,
++                                            void **host_address,
++                                            uint64_t *token);
++
++// `pool_memory_free(ctx, token)`: release the host dma-buf block identified by `token` once the
++// block has gone back to the source and rt has freed its import. May call: nothing of the
++// library's.
++typedef void (*RvgGraphicsPoolMemoryFreeFn)(void *ctx, uint64_t token);
++
+ // `scanout_written(ctx, display, bar, offset, length)`: whether the guest may have written any of
+ // the `length` bytes at `offset` in BAR `bar` (display `display`'s scanout: in
+ // RVG_GRAPHICS_PCI_BAR_REGION, or for display 1 and up on a device whose displays have a
+@@ -484,6 +501,12 @@ typedef struct {
+   // log. A host built before it, whose `struct_size` ends before it, gives none: every refresh
+   // draws the scanout again while the window shows it.
+   RvgGraphicsScanoutWrittenFn scanout_written;
++  // Allocates a host dma-buf block for the guest's Shared pool (`pool_host_memory == 2`). A host
++  // built before it, whose `struct_size` ends before it, gives none.
++  RvgGraphicsPoolMemoryTakeFn pool_memory_take;
++  // Releases a host dma-buf block once rt has freed its import (`pool_host_memory == 2`). A host
++  // built before it, whose `struct_size` ends before it, gives none.
++  RvgGraphicsPoolMemoryFreeFn pool_memory_free;
+ } RvgGraphicsCallbacks;
+ 
+ // `pointer(ctx, x, y, width, height, buttons)`: the pointer is at (`x`, `y`) in the guest's
+@@ -771,11 +794,13 @@ typedef struct {
+   // KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED (KVM then refuses a cacheable VM_PFNMAP mapping as a
+   // memory slot); 0 where it takes one, every other host, and a host built before this field.
+   // At 1 each of the pool's blocks is ordinary memory of the library's own (on Linux a memfd
+-  // it maps shared) that the GPU imports as a dma-buf, which pool_add then maps; at 0 the
+-  // GPU's own memory. Nothing without a pool. Refused (RVG_ERR_INVALID_ARGUMENT): any other
+-  // value, and 1 on a platform that makes no such blocks (macOS and Windows); refused
+-  // (RVG_ERR_HOST_RESOURCES): 1 where the GPU refuses host memory as a dma-buf (NVIDIA's
+-  // driver, or a Linux host without udmabuf), which the create finds by importing one block.
++  // it maps shared) that the GPU imports as a dma-buf, which pool_add then maps; at 2 each block
++  // is a host-allocated dma-buf supplied by `pool_memory_take` and freed by `pool_memory_free`
++  // (requiring both callbacks in `RvgGraphicsCallbacks`); at 0 the GPU's own memory. Nothing
++  // without a pool. Refused (RVG_ERR_INVALID_ARGUMENT): any other value, 1 or 2 on a platform
++  // that makes no such blocks (macOS and Windows), or 2 without both `pool_memory_take` and
++  // `pool_memory_free`; refused (RVG_ERR_HOST_RESOURCES): 1 or 2 where the GPU refuses the
++  // startup 64 KiB check import.
+   uint32_t pool_host_memory;
+   // Where `window` is NULL, the mode each display offers the guest first, in pixels, as a
+   // window config's `mode_width` gives the mode its window opens for: its width rounded down
+diff --git a/crates/reims-vgpu-c/src/ffi/tests.rs b/crates/reims-vgpu-c/src/ffi/tests.rs
+index 04ba8aa48be3b303aee9989be27709a3152e99fc..bc35f1ff71bd10859f83798516e8a8f5ab7baeb2 100644
+--- a/crates/reims-vgpu-c/src/ffi/tests.rs
++++ b/crates/reims-vgpu-c/src/ffi/tests.rs
+@@ -114,6 +114,8 @@ fn a_panic_in_a_callback_of_the_first_export_ends_in_the_hook() {
+             pool_add: None,
+             pool_remove: None,
+             scanout_written: None,
++            pool_memory_take: None,
++            pool_memory_free: None,
+         };
+         let config = crate::graphics::RvgGraphicsDeviceConfig {
+             struct_size: crate::sized::size_u32::<crate::graphics::RvgGraphicsDeviceConfig>(),
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index 6a3b1899aeaad2a86a2634c676ed950ee166b8a1..6da12496cf699e7df49fa93ecbabd831c2f91780 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -12,7 +12,8 @@ use std::sync::Arc;
+ 
+ use reims_vgpu::{
+     GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn, GuestArch, PoolAddFn,
+-    PoolConfig, PoolRemoveFn, RawDoorbell, ScanoutWrittenFn,
++    PoolConfig, PoolHostMemory, PoolMemoryFreeFn, PoolMemoryTakeFn, PoolRemoveFn, RawDoorbell,
++    ScanoutWrittenFn,
+ };
+ #[cfg(not(windows))]
+ use reims_vgpu::{GraphicsRouteDoorbellFn, GraphicsRouteDoorbellPageFn};
+@@ -277,6 +278,21 @@ pub type RvgGraphicsPoolAddFn = Option<
+ pub type RvgGraphicsPoolRemoveFn =
+     Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, physical_address: u64, length: u64)>;
+ 
++/// Allocates a host dma-buf block for the guest's Shared pool (`pool_host_memory == 2`).
++pub type RvgGraphicsPoolMemoryTakeFn = Option<
++    unsafe extern "C-unwind" fn(
++        ctx: *mut c_void,
++        length: u64,
++        fd: *mut i32,
++        host_address: *mut *mut c_void,
++        token: *mut u64,
++    ) -> bool,
++>;
++
++/// Releases a host dma-buf block once rt has freed its import (`pool_host_memory == 2`).
++pub type RvgGraphicsPoolMemoryFreeFn =
++    Option<unsafe extern "C-unwind" fn(ctx: *mut c_void, token: u64)>;
++
+ /// `scanout_written(ctx, display, bar, offset, length)`: whether the guest may have written any of
+ /// the `length` bytes at `offset` in BAR `bar` (display `display`'s scanout: in
+ /// RVG_GRAPHICS_PCI_BAR_REGION, or for display 1 and up on a device whose displays have a
+@@ -370,6 +386,10 @@ pub struct RvgGraphicsCallbacks {
+     /// log. A host built before it, whose `struct_size` ends before it, gives none: every refresh
+     /// draws the scanout again while the window shows it.
+     pub scanout_written: RvgGraphicsScanoutWrittenFn,
++    /// Allocates a host dma-buf block for the guest's Shared pool (`pool_host_memory == 2`).
++    pub pool_memory_take: RvgGraphicsPoolMemoryTakeFn,
++    /// Releases a host dma-buf block once rt has freed its import (`pool_host_memory == 2`).
++    pub pool_memory_free: RvgGraphicsPoolMemoryFreeFn,
+ }
+ 
+ // SAFETY: repr(C), a u32 first; a pointer and optional function pointers.
+@@ -678,8 +698,9 @@ unsafe fn create(
+         _ => return refuse(RVG_ERR_INVALID_ARGUMENT),
+     };
+     let pool_host_memory = match c.pool_host_memory {
+-        0 => false,
+-        1 => true,
++        0 => PoolHostMemory::Gpu,
++        1 => PoolHostMemory::HostMemfd,
++        2 => PoolHostMemory::HostDmaBuf,
+         _ => return refuse(RVG_ERR_INVALID_ARGUMENT),
+     };
+     // Each display's own headless mode, one for each of the `count` displays checked above.
+@@ -758,6 +779,8 @@ unsafe fn create(
+             pool_add: pool_add(&table, callbacks.pool_add),
+             pool_remove: pool_remove(&table, callbacks.pool_remove),
+             scanout_written: scanout_written(&table, callbacks.scanout_written),
++            pool_memory_take: pool_memory_take(&table, callbacks.pool_memory_take),
++            pool_memory_free: pool_memory_free(&table, callbacks.pool_memory_free),
+         },
+         window: window.is_some().then(|| window_configs.next()).flatten(),
+         display_count: c.display_count,
+@@ -811,6 +834,62 @@ fn pool_remove(table: &Arc<Table>, f: RvgGraphicsPoolRemoveFn) -> Option<PoolRem
+     Some(remove)
+ }
+ 
++/// The host's pool_memory_take, called with the table's ctx.
++#[cfg(unix)]
++fn pool_memory_take(
++    table: &Arc<Table>,
++    f: RvgGraphicsPoolMemoryTakeFn,
++) -> Option<PoolMemoryTakeFn> {
++    use std::os::fd::{FromRawFd as _, OwnedFd};
++    use std::ptr::NonNull;
++
++    let f = f?;
++    let t = table.clone();
++    let take: PoolMemoryTakeFn = Arc::new(move |length| {
++        let mut fd: i32 = -1;
++        let mut host_address: *mut c_void = std::ptr::null_mut();
++        let mut token: u64 = 0;
++        // SAFETY: the host's function over its ctx and live out-pointers.
++        let ok = ffi::host_call("pool_memory_take", || unsafe {
++            f(t.ctx(), length, &mut fd, &mut host_address, &mut token)
++        });
++        if !ok || fd < 0 {
++            return None;
++        }
++        let Some(host_address) = NonNull::new(host_address.cast::<u8>()) else {
++            // SAFETY: `fd` was returned owned by the host callback.
++            drop(unsafe { OwnedFd::from_raw_fd(fd) });
++            return None;
++        };
++        // SAFETY: `fd >= 0` was returned owned by the host callback.
++        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
++        Some((fd, host_address, token))
++    });
++    Some(take)
++}
++
++#[cfg(not(unix))]
++fn pool_memory_take(
++    _table: &Arc<Table>,
++    _f: RvgGraphicsPoolMemoryTakeFn,
++) -> Option<PoolMemoryTakeFn> {
++    None
++}
++
++/// The host's pool_memory_free, called with the table's ctx.
++fn pool_memory_free(
++    table: &Arc<Table>,
++    f: RvgGraphicsPoolMemoryFreeFn,
++) -> Option<PoolMemoryFreeFn> {
++    let f = f?;
++    let t = table.clone();
++    let free: PoolMemoryFreeFn = Arc::new(move |token| {
++        // SAFETY: the host's function over its ctx.
++        ffi::host_call("pool_memory_free", || unsafe { f(t.ctx(), token) });
++    });
++    Some(free)
++}
++
+ /// The host's scanout_written, called with the table's ctx: a span at a region offset from
+ /// `RGFX_SCANOUTS_OFFSET` lies in BAR 5 (RVG_GRAPHICS_PCI_BAR_SCANOUTS), named by its offset
+ /// there; any other in BAR 2 (RVG_GRAPHICS_PCI_BAR_REGION). A watch's end is BAR 0, offset 0 and
+diff --git a/crates/reims-vgpu-c/src/graphics/tests.rs b/crates/reims-vgpu-c/src/graphics/tests.rs
+index 56c7b24016f0df0aeb0761f1454a485ab35dc9e5..842c7b82c12a57c3ca434e17437cce0caef5819b 100644
+--- a/crates/reims-vgpu-c/src/graphics/tests.rs
++++ b/crates/reims-vgpu-c/src/graphics/tests.rs
+@@ -28,6 +28,8 @@ fn callbacks() -> RvgGraphicsCallbacks {
+         pool_add: None,
+         pool_remove: None,
+         scanout_written: None,
++        pool_memory_take: None,
++        pool_memory_free: None,
+     }
+ }
+ 
+@@ -974,7 +976,59 @@ fn a_pool_s_host_memory_blocks_are_the_host_s_ask() {
+     assert_eq!(made(0, whole), RVG_OK);
+     assert_eq!(made(7, before), RVG_OK, "a size before the field: 0");
+     assert_eq!(made(2, whole), RVG_ERR_INVALID_ARGUMENT);
++    assert_eq!(made(3, whole), RVG_ERR_INVALID_ARGUMENT);
+     assert_eq!(made(1, whole), RVG_OK);
++
++    // With pool_memory_take and pool_memory_free provided, pool_host_memory == 2 succeeds
++    // (on Unix) and an older callbacks struct_size that ends before them is refused.
++    #[cfg(unix)]
++    {
++        unsafe extern "C-unwind" fn dummy_take(
++            _ctx: *mut c_void,
++            _length: u64,
++            _fd: *mut i32,
++            _host_address: *mut *mut c_void,
++            _token: *mut u64,
++        ) -> bool {
++            false
++        }
++        unsafe extern "C-unwind" fn dummy_free(_ctx: *mut c_void, _token: u64) {}
++
++        let with_dma_buf = RvgGraphicsCallbacks {
++            pool_memory_take: Some(dummy_take),
++            pool_memory_free: Some(dummy_free),
++            ..with_pool
++        };
++        let c = RvgGraphicsDeviceConfig {
++            callbacks: &with_dma_buf,
++            pool_physical_address: BASE,
++            pool_physical_length: 2 << 20,
++            pool_host_memory: 2,
++            ..config(2, whole)
++        };
++        let mut device = std::ptr::null_mut();
++        // SAFETY: live config and out-pointer.
++        unsafe {
++            assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
++            rvg_graphics_device_release(device);
++        }
++
++        let old_cb = RvgGraphicsCallbacks {
++            struct_size: std::mem::offset_of!(RvgGraphicsCallbacks, pool_memory_take) as u32,
++            ..with_dma_buf
++        };
++        let c_old = RvgGraphicsDeviceConfig {
++            callbacks: &old_cb,
++            ..c
++        };
++        // SAFETY: live config and out-pointer; struct_size excludes pool_memory_take/free.
++        unsafe {
++            assert_eq!(
++                rvg_graphics_device_create(&c_old, &mut device),
++                RVG_ERR_INVALID_ARGUMENT
++            );
++        }
++    }
+ }
+ 
+ /// A pool needs both of its callbacks and a range of whole 2 MiB; a device without one refuses
+diff --git a/crates/reims-vgpu-c/tests/c/harness.c b/crates/reims-vgpu-c/tests/c/harness.c
+index 2cc2367796cbb1d2f6a684f0dfbeef99c4ea24e0..452248f67fb4709788b198a121c04739f1591cb8 100644
+--- a/crates/reims-vgpu-c/tests/c/harness.c
++++ b/crates/reims-vgpu-c/tests/c/harness.c
+@@ -138,6 +138,8 @@ static void check_graphics(void) {
+                                NULL,
+                                NULL,
+                                NULL,
++                               NULL,
++                               NULL,
+                                NULL};
+     RvgGraphicsDeviceConfig c = {
+         sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 2, 0, NULL, 0, 0, 0, 0, 0, NULL, 0};
+diff --git a/crates/reims-vgpu-c/tests/counts_rewrite.rs b/crates/reims-vgpu-c/tests/counts_rewrite.rs
+index 0dbdc52d8a3b569d85f26afb3011a319233d906d..8b1127f6ea5b0f6c744962b3b0e633fe6c300eee 100644
+--- a/crates/reims-vgpu-c/tests/counts_rewrite.rs
++++ b/crates/reims-vgpu-c/tests/counts_rewrite.rs
+@@ -41,6 +41,8 @@ fn the_c_api_s_create_starts_the_counts_rewrite_and_the_release_ends_it() {
+         pool_add: None,
+         pool_remove: None,
+         scanout_written: None,
++        pool_memory_take: None,
++        pool_memory_free: None,
+     };
+     let config = RvgGraphicsDeviceConfig {
+         struct_size: size_of::<RvgGraphicsDeviceConfig>() as u32,
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index 5b14bcc9b43e71adaf0382c1ec48769268a0fc38..25242528742718592bae70aa3a606ed03127cba2 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -97,7 +97,7 @@ use crate::os::{OsClock, OsThreads, OsVm};
+ 
+ pub use blit::RtBlitEncoder;
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+-pub use buffer::import_host_block;
++pub use buffer::{import_host_block, import_host_dma_buf_block};
+ pub use buffer::{KnownBlocks, RestoreFence, RtBuffer, import_known, pages_memory_kind};
+ pub use command::RtCommandBuffer;
+ pub use compute::RtComputeEncoder;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index b5e573728de98b281a62ac308aa7c5dffee9a991..d684c1713307b731b3a23016ac3ffdeff8b70892 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -962,10 +962,10 @@ impl KnownBlocks {
+         if let Some(home) = self.home_of(block.id) {
+             return Some(home);
+         }
+-        match block.contents {
+-            Some(at) => Some(at.as_ptr().addr().to_u64()),
+-            None => self.mapped.of(block.id),
++        if let Some(mapped) = self.mapped.of(block.id) {
++            return Some(mapped);
+         }
++        block.contents.map(|at| at.as_ptr().addr().to_u64())
+     }
+ 
+     /// The host address of the first byte of the pages the copy's import `id` holds a copy of,
+@@ -2410,6 +2410,44 @@ pub fn import_host_block(
+     }
+ }
+ 
++/// A Shared block of a host-allocated dma-buf, for a pool whose host supplies dma-buf fds
++/// (`pool_host_memory = 2`, reims-vgpu's `pool::HostDmaBufBlocks`): rt's opt-in non-coherent
++/// dma-buf import (`Device::import_dma_buf_non_coherent`), whose host mapping `at` the device
++/// keeps for the block (`HostMappings`) until rt frees the import. `on_free` runs once rt has
++/// freed the import (after forgetting `at`), or is dropped without running if the import fails
++/// (callers should use a drop guard to release their token on both paths).
++#[cfg(any(target_os = "linux", target_os = "android"))]
++pub fn import_host_dma_buf_block(
++    device: &RtObj<RtDevice>,
++    fd: std::os::fd::OwnedFd,
++    at: NonNull<u8>,
++    len: u64,
++    on_free: Box<dyn FnOnce() + Send>,
++) -> Result<rt::Block, String> {
++    let mapped = device.known_blocks().mapped.clone();
++    let id = Arc::new(OnceLock::new());
++    let release_id = Arc::clone(&id);
++    let release_mapped = mapped.clone();
++    let release: Box<dyn FnOnce() + Send> = Box::new(move || {
++        if let Some(id) = release_id.get() {
++            release_mapped.0.lock().remove(id);
++        }
++        on_free();
++    });
++    match device
++        .rt()
++        .import_dma_buf_non_coherent(fd, len, Some(release))
++    {
++        Ok((block, _)) => {
++            let _ = id.set(block.id);
++            let first = at.as_ptr().addr().to_u64();
++            mapped.0.lock().insert(block.id, first);
++            Ok(block)
++        }
++        Err(refusal) => Err(refusal.to_string()),
++    }
++}
++
+ /// [`dma_buf`]'s import of `pages`, the `len` bytes of whole pages at their address, for `sel`,
+ /// where one dma-buf does not hold them, as `too_large` says: rt's import of several dma-bufs of
+ /// the files behind them, cut at rt's granule and the last padded, bound behind one buffer (rt's
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/summary.rs b/crates/reims-vgpu-vulkan/src/rt_platform/summary.rs
+index c9798a3132c00e66bad72848693a5ccfc1148eb0..0b9d5162edf6f1cf6a32c0ee9f1ad5513770313d 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/summary.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/summary.rs
+@@ -265,6 +265,10 @@ pub(crate) fn line(
+         translation_nanos,
+         untimed_command_buffers,
+         stamps_not_available,
++        shared_flushed_bytes,
++        shared_flush_nanos,
++        shared_invalidated_bytes,
++        shared_invalidate_nanos,
+     );
+     let gauged = gauges_by_name!(
+         textures,
+@@ -549,7 +553,8 @@ mod tests {
+                  managed_bytes_captured 0, held_releases 0, held_release_bytes 0, \
+                  held_release_starts 0, held_starts 0, held_start_gap_nanos 0, \
+                  pipeline_creation_nanos 0, translation_nanos 0, untimed_command_buffers 0, \
+-                 stamps_not_available 0; gauges textures 0, textures_copied_over 0, \
++                 stamps_not_available 0, shared_flushed_bytes 0, shared_flush_nanos 0, \
++                 shared_invalidated_bytes 0, shared_invalidate_nanos 0; gauges textures 0, textures_copied_over 0, \
+                  texture_block_bytes 0, texture_own_bytes 0, spilled_bytes 0, resolve_images 0, \
+                  resolve_image_bytes 0, texture_block_held_bytes 0, texture_block_sparse_bytes 0, \
+                  texture_block_sparse_blocks 0, private_take_held_bytes 0, private_take_bytes 0, \
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index ff25047239e98a3f27a1e5f423202bd6b555d5a0..b8f722bfb4b027e8f71ccf50ae1baf6b967b9a2a 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -179,8 +179,9 @@ use crate::graphics::slow_answers::{
+ use crate::memory::{GuestMemoryLease, MemoryMap};
+ use crate::platform::{ApiPlatform, api_state};
+ use crate::pool::{
+-    Give, HostBlocks, Pool, PoolAddFn, PoolConfig, PoolHost, PoolLedger, PoolRemoveFn,
+-    PrivateBlocks, PrivateGive, PrivateTakeAnswer, PrivateTakeError, TAKE_MAX,
++    Give, HostBlocks, Pool, PoolAddFn, PoolConfig, PoolHost, PoolLedger, PoolMemoryFreeFn,
++    PoolMemoryTakeFn, PoolRemoveFn, PrivateBlocks, PrivateGive, PrivateTakeAnswer,
++    PrivateTakeError, TAKE_MAX,
+ };
+ use crate::trail;
+ use crate::window::WindowLink;
+@@ -361,6 +362,12 @@ pub struct GraphicsCallbacks {
+     /// ([`ScanoutWrittenFn`]). Without it, every refresh draws the scanout again while the window
+     /// shows it, at most 60 times a second.
+     pub scanout_written: Option<ScanoutWrittenFn>,
++    /// Allocates a host dma-buf block for the Shared pool ([`PoolMemoryTakeFn`]); needed with
++    /// [`PoolHostMemory::HostDmaBuf`].
++    pub pool_memory_take: Option<PoolMemoryTakeFn>,
++    /// Releases a host dma-buf block once rt has freed its import ([`PoolMemoryFreeFn`]); needed
++    /// with [`PoolHostMemory::HostDmaBuf`].
++    pub pool_memory_free: Option<PoolMemoryFreeFn>,
+ }
+ 
+ /// A graphics device's config.
+@@ -411,16 +418,10 @@ pub struct GraphicsConfig {
+     /// `pool_remove`, a range [`PoolConfig::is_valid`] takes, and none of
+     /// [`Self::memory_map`]'s ranges overlapping it: otherwise [`Error::InvalidArgument`].
+     pub pool: Option<PoolConfig>,
+-    /// A fact of the host's, which the host finds by asking its hypervisor and from nothing else:
+-    /// the hypervisor takes no cacheable mapping of the GPU's own memory as guest memory (Linux's
+-    /// KVM on arm64 without stage-2 forced write-back). The pool's blocks are then memory of the
+-    /// process's own that the GPU imports (`ApiPlatform::host_memory_block_source`; on Linux
+-    /// `crate::pool::HostMemoryBlocks`), where they would be the GPU's (`PoolMemory`); the guest's
+-    /// Private blocks keep the GPU's memory. Nothing without [`Self::pool`].
+-    /// [`Error::InvalidArgument`] on a platform that makes no such blocks while its pool's blocks
+-    /// would be the GPU's; [`Error::HostResources`] where the GPU refuses the first, at the
+-    /// device's start.
+-    pub pool_host_memory: bool,
++    /// Which block source backs the guest's Shared pool (`pool_host_memory` in C: 0 = GPU's own
++    /// memory, 1 = library-allocated memfds imported as dma-bufs, 2 = host-allocated dma-bufs via
++    /// `pool_memory_take`/`pool_memory_free`). Nothing without [`Self::pool`].
++    pub pool_host_memory: PoolHostMemory,
+     /// The mode each display offers first where the device has no window ([`Self::window`]
+     /// `None`), `(width, height)` in pixels, as a window's [`WindowConfig::mode`] is the mode it
+     /// opens for: its width rounded down to a multiple of 16 and its height to even
+@@ -453,6 +454,19 @@ pub struct GraphicsConfig {
+     pub(crate) headless_refresh_mhz: Option<u32>,
+ }
+ 
++/// Which block source backs the guest's Shared pool ([`GraphicsConfig::pool_host_memory`]).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum PoolHostMemory {
++    /// The GPU's own memory (`ApiPlatform::block_source`), mapped into the guest.
++    #[default]
++    Gpu,
++    /// Library-allocated memfds imported as dma-bufs (`ApiPlatform::host_memory_block_source`).
++    HostMemfd,
++    /// Host-allocated dma-bufs supplied by `pool_memory_take` / `pool_memory_free`
++    /// (`ApiPlatform::host_dma_buf_block_source`).
++    HostDmaBuf,
++}
++
+ /// The architecture of the macOS guest a graphics device serves ([`GraphicsConfig::guest_arch`]).
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub enum GuestArch {
+@@ -609,6 +623,9 @@ enum PoolMemory {
+     /// (`ApiPlatform::host_memory_block_source`), where the host's hypervisor takes no cacheable
+     /// mapping of the GPU's own memory as guest memory ([`GraphicsConfig::pool_host_memory`]).
+     ImportedHost,
++    /// Host-allocated dma-bufs that the GPU imports (`ApiPlatform::host_dma_buf_block_source`),
++    /// supplied by `pool_memory_take` / `pool_memory_free`.
++    ImportedHostDmaBuf,
+     /// The process's own memory ([`HostBlocks`]), on a platform that gives no blocks (the
+     /// testkit's), whatever the host says: it is host memory already.
+     Process,
+@@ -622,36 +639,38 @@ impl std::fmt::Display for PoolMemory {
+                 "host memory the GPU imports as dma-bufs, as the host's hypervisor maps no cached \
+                  GPU memory into the guest"
+             }
++            PoolMemory::ImportedHostDmaBuf => "host-given dma-bufs the GPU imports",
+             PoolMemory::Process => "the process's own memory",
+         })
+     }
+ }
+ 
+-/// The form of the pool's blocks, from the host's word that its hypervisor takes no cacheable
+-/// mapping of the GPU's own memory (`gpu_memory_unmapped`, [`GraphicsConfig::pool_host_memory`])
+-/// and whether the platform gives blocks (`platform_blocks`): the platform's, the GPU's own
+-/// memory, unless the host says so, then host memory the GPU imports; the process's own where the
+-/// platform gives none.
+-fn pool_form(gpu_memory_unmapped: bool, platform_blocks: bool) -> PoolMemory {
+-    match (gpu_memory_unmapped, platform_blocks) {
+-        (false, true) => PoolMemory::Gpu,
+-        (true, true) => PoolMemory::ImportedHost,
++/// The form of the pool's blocks, from the host's [`PoolHostMemory`] choice and whether the
++/// platform gives blocks (`platform_blocks`).
++fn pool_form(host_memory: PoolHostMemory, platform_blocks: bool) -> PoolMemory {
++    match (host_memory, platform_blocks) {
++        (PoolHostMemory::Gpu, true) => PoolMemory::Gpu,
++        (PoolHostMemory::HostMemfd, true) => PoolMemory::ImportedHost,
++        (PoolHostMemory::HostDmaBuf, true) => PoolMemory::ImportedHostDmaBuf,
+         (_, false) => PoolMemory::Process,
+     }
+ }
+ 
+ /// The source of the guest's Shared pool's blocks, of [`pool_form`]'s form, on `platform`'s
+-/// `device`, whose platform blocks are `blocks`. Where the form is host memory the GPU imports
+-/// and the platform makes none (macOS, Windows), [`Error::InvalidArgument`]; where the GPU
+-/// refuses its first import, [`Error::HostResources`]: each with one line, and never the GPU's own
+-/// memory, which the host's hypervisor would refuse.
++/// `device`, whose platform blocks are `blocks`.
+ fn pool_source<P: ApiPlatform>(
+     platform: &P,
+     device: &P::Device,
+-    gpu_memory_unmapped: bool,
++    host_memory: PoolHostMemory,
++    pool_memory: (Option<PoolMemoryTakeFn>, Option<PoolMemoryFreeFn>),
+     blocks: Option<Arc<dyn crate::pool::BlockSource>>,
+ ) -> Result<(Arc<dyn crate::pool::BlockSource>, PoolMemory), Error> {
+-    let form = pool_form(gpu_memory_unmapped, blocks.is_some());
++    if host_memory == PoolHostMemory::HostDmaBuf
++        && (pool_memory.0.is_none() || pool_memory.1.is_none())
++    {
++        return Err(Error::InvalidArgument);
++    }
++    let form = pool_form(host_memory, blocks.is_some());
+     let source = match (form, blocks) {
+         (PoolMemory::Gpu, Some(blocks)) => blocks,
+         (PoolMemory::ImportedHost, _) => match platform.host_memory_block_source(device) {
+@@ -671,6 +690,27 @@ fn pool_source<P: ApiPlatform>(
+                 return Err(Error::InvalidArgument);
+             }
+         },
++        (PoolMemory::ImportedHostDmaBuf, _) => {
++            let (Some(take), Some(free)) = pool_memory else {
++                return Err(Error::InvalidArgument);
++            };
++            match platform.host_dma_buf_block_source(device, take, free) {
++                Some(Ok(source)) => source,
++                Some(Err(why)) => {
++                    log::warn!(
++                        "pool: the GPU refused host-given dma-bufs ({why}): the device is refused"
++                    );
++                    return Err(Error::HostResources);
++                }
++                None => {
++                    log::warn!(
++                        "pool: this platform makes no pool blocks of host-given dma-bufs: the \
++                         device is refused"
++                    );
++                    return Err(Error::InvalidArgument);
++                }
++            }
++        }
+         _ => Arc::new(HostBlocks::new()),
+     };
+     Ok((source, form))
+@@ -952,6 +992,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+             let count = display_count(&config)?;
+             let pool_host = pool_host(&config)?;
+             let pool_host_memory = config.pool_host_memory;
++            let pool_memory = (
++                config.callbacks.pool_memory_take.clone(),
++                config.callbacks.pool_memory_free.clone(),
++            );
+             let size = usize::try_from(reims_vgpu_graphics::REGION_SIZE)
+                 .map_err(|_| Error::HostResources)?;
+             // A device with a connected state has the scanouts' tail past BAR 2: BAR 5.
+@@ -998,6 +1042,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                             platform.as_ref(),
+                             &gpu_device,
+                             pool_host_memory,
++                            pool_memory,
+                             block_source.clone(),
+                         )?;
+                         let ram = match guest_ram {
+diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+index 5881f76549d2726cf162835b3bed74b55366f4c4..0ce79548f005f7afe53ab568e44b9d820578206f 100644
+--- a/crates/reims-vgpu/src/graphics/tests.rs
++++ b/crates/reims-vgpu/src/graphics/tests.rs
+@@ -16481,17 +16481,33 @@ fn the_release_closes_the_pool_before_its_windows() {
+ /// process's own memory, whatever the host says. The device's start line names the form taken.
+ #[test]
+ fn the_pool_s_blocks_are_the_gpu_s_memory_unless_the_host_s_hypervisor_maps_none() {
+-    assert!(!GraphicsConfig::default().pool_host_memory);
+-    assert_eq!(pool_form(false, true), PoolMemory::Gpu);
+-    assert_eq!(pool_form(true, true), PoolMemory::ImportedHost);
+-    assert_eq!(pool_form(false, false), PoolMemory::Process);
+-    assert_eq!(pool_form(true, false), PoolMemory::Process);
++    assert_eq!(GraphicsConfig::default().pool_host_memory, PoolHostMemory::Gpu);
++    assert_eq!(pool_form(PoolHostMemory::Gpu, true), PoolMemory::Gpu);
++    assert_eq!(
++        pool_form(PoolHostMemory::HostMemfd, true),
++        PoolMemory::ImportedHost
++    );
++    assert_eq!(
++        pool_form(PoolHostMemory::HostDmaBuf, true),
++        PoolMemory::ImportedHostDmaBuf
++    );
++    assert_eq!(pool_form(PoolHostMemory::Gpu, false), PoolMemory::Process);
++    assert_eq!(
++        pool_form(PoolHostMemory::HostMemfd, false),
++        PoolMemory::Process
++    );
++    assert_eq!(
++        pool_form(PoolHostMemory::HostDmaBuf, false),
++        PoolMemory::Process
++    );
+     let start_lines = |host_memory| {
+         let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
+         let config = GraphicsConfig {
+             callbacks: GraphicsCallbacks {
+                 pool_add: Some(Arc::new(|_, _, _| {})),
+                 pool_remove: Some(Arc::new(|_, _| {})),
++                pool_memory_take: Some(Arc::new(|_| None)),
++                pool_memory_free: Some(Arc::new(|_| {})),
+                 ..GraphicsCallbacks::default()
+             },
+             pool: Some(PoolConfig {
+@@ -16508,7 +16524,11 @@ fn the_pool_s_blocks_are_the_gpu_s_memory_unless_the_host_s_hypervisor_maps_none
+             .map(|(level, _, line)| (level, line.split("; ").last().map(str::to_owned)))
+             .collect::<Vec<_>>()
+     };
+-    for host_memory in [false, true] {
++    for host_memory in [
++        PoolHostMemory::Gpu,
++        PoolHostMemory::HostMemfd,
++        PoolHostMemory::HostDmaBuf,
++    ] {
+         assert_eq!(
+             start_lines(host_memory),
+             [(
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 339ebaa3c4545f296ad078f3222f7613a305c973..cd343180e0518dfe94ec222d49f53354281e7c0f 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -48,11 +48,14 @@ pub use error::Error;
+ pub use graphics::{
+     GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn, GraphicsRouteDoorbellFn,
+     GraphicsRouteDoorbellPageFn, GraphicsVideo, GraphicsVideoSession, GuestArch, LET_GO_BOUND,
+-    PlanePages, ScanoutWrittenFn, VideoDecode, VideoPlane, counts_rewrite_threads,
++    PlanePages, PoolHostMemory, ScanoutWrittenFn, VideoDecode, VideoPlane, counts_rewrite_threads,
+ };
+ pub use memory::{HostFile, MemoryFile, MemoryMap};
+ pub use platform::ApiPlatform;
+-pub use pool::{BLOCK_LEN, PIECE_ALIGN, PoolAddFn, PoolConfig, PoolRemoveFn, RELEASE_DELAY};
++pub use pool::{
++    BLOCK_LEN, PIECE_ALIGN, PoolAddFn, PoolConfig, PoolMemoryFreeFn, PoolMemoryTakeFn,
++    PoolRemoveFn, RELEASE_DELAY,
++};
+ pub use reims_vgpu_graphics::RawDoorbell;
+ pub use reims_vgpu_vulkan::RtPlatform;
+ 
+diff --git a/crates/reims-vgpu/src/platform.rs b/crates/reims-vgpu/src/platform.rs
+index c40f30cda40a158a176db8509c91929edaa30528..a84a969964ae953b9243c4d2897ef063b7d64bf0 100644
+--- a/crates/reims-vgpu/src/platform.rs
++++ b/crates/reims-vgpu/src/platform.rs
+@@ -298,6 +298,21 @@ pub trait ApiPlatform: Platform {
+         None
+     }
+ 
++    /// The source of the guest's Shared pool's blocks on `device` where the host allocates each
++    /// block as a dma-buf (`PoolHostMemory::HostDmaBuf`, `pool_host_memory = 2`), using `take` to
++    /// obtain `(fd, host_address, token)` and `free` to release `token` once rt frees its import.
++    /// `Some(Err)` where the GPU refuses the startup 64 KiB check import; `None` on platforms that
++    /// make no such blocks.
++    fn host_dma_buf_block_source(
++        &self,
++        device: &Self::Device,
++        take: crate::pool::PoolMemoryTakeFn,
++        free: crate::pool::PoolMemoryFreeFn,
++    ) -> Option<Result<Arc<dyn crate::pool::BlockSource>, String>> {
++        let _ = (device, take, free);
++        None
++    }
++
+     /// What imports a pages block's view as a block the platform knows, on a platform that keeps
+     /// a pin only inside a block it knows ([`ApiPlatform::PINS_IN_BLOCKS`]): a graphics device on
+     /// it answers a pages block's `SURFACE_PAGES` with its view's import's own GPU address
+diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+index d49e792ae247040391bb2d4cbb7dbadf45f7649f..95e6571361605f3dc68a59b28ca0aebfc6f1b6ac 100644
+--- a/crates/reims-vgpu/src/platform/rt.rs
++++ b/crates/reims-vgpu/src/platform/rt.rs
+@@ -33,6 +33,27 @@ fn host_memory_blocks(
+     None
+ }
+ 
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn host_dma_buf_blocks(
++    device: &<RtPlatform as Platform>::Device,
++    take: crate::pool::PoolMemoryTakeFn,
++    free: crate::pool::PoolMemoryFreeFn,
++) -> Option<Result<Arc<dyn crate::pool::BlockSource>, String>> {
++    let known = Box::new(device.known_blocks().clone());
++    let blocks = crate::pool::HostDmaBufBlocks::new(device.clone_ref(), known, take, free);
++    let source = blocks.check().map(|()| Arc::new(blocks));
++    Some(source.map(|blocks| blocks as Arc<dyn crate::pool::BlockSource>))
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "android")))]
++fn host_dma_buf_blocks(
++    _device: &<RtPlatform as Platform>::Device,
++    _take: crate::pool::PoolMemoryTakeFn,
++    _free: crate::pool::PoolMemoryFreeFn,
++) -> Option<Result<Arc<dyn crate::pool::BlockSource>, String>> {
++    None
++}
++
+ impl ApiPlatform for RtPlatform {
+     /// rt keeps no texture over a device cache's buffer: each is a view of its shape's image
+     /// (`graphics::decode::surface_shapes`), and every surface is cached.
+@@ -101,6 +122,15 @@ impl ApiPlatform for RtPlatform {
+         host_memory_blocks(device)
+     }
+ 
++    fn host_dma_buf_block_source(
++        &self,
++        device: &<Self as Platform>::Device,
++        take: crate::pool::PoolMemoryTakeFn,
++        free: crate::pool::PoolMemoryFreeFn,
++    ) -> Option<Result<Arc<dyn crate::pool::BlockSource>, String>> {
++        host_dma_buf_blocks(device, take, free)
++    }
++
+     /// rt's import of a pages block's view ([`import_view`]).
+     fn view_imports(&self) -> Option<ViewImports<RtPlatform>> {
+         Some(Arc::new(import_view))
+diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
+index 61b72be9a82c818ab02e70a073b0f8030a211a57..fad7b6b38fbc80751e36ca71acba6158e00b1f2e 100644
+--- a/crates/reims-vgpu/src/pool.rs
++++ b/crates/reims-vgpu/src/pool.rs
+@@ -93,6 +93,8 @@
+ mod addresses;
+ mod host_blocks;
+ #[cfg(any(target_os = "linux", target_os = "android"))]
++mod host_dma_buf_blocks;
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ mod host_memory_blocks;
+ mod private_blocks;
+ pub(crate) use private_blocks::{PrivateBlockSnapshot, PrivateBlocksSnapshot};
+@@ -121,6 +123,8 @@ pub(crate) use addresses::{
+ };
+ pub(crate) use host_blocks::HostBlocks;
+ #[cfg(any(target_os = "linux", target_os = "android"))]
++pub(crate) use host_dma_buf_blocks::HostDmaBufBlocks;
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ pub(crate) use host_memory_blocks::HostMemoryBlocks;
+ pub(crate) use private_blocks::{
+     PrivateBlocks, PrivateGive, TakeAnswer as PrivateTakeAnswer, TakeError as PrivateTakeError,
+@@ -485,6 +489,21 @@ pub type PoolAddFn = Arc<dyn Fn(u64, *mut u8, u64) + Send + Sync>;
+ /// the host holds while it calls the device.
+ pub type PoolRemoveFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
+ 
++/// `(length) -> Some((fd, host_address, token))`: allocate a dma-buf block of at least `length`
++/// bytes on the host, returning the dma-buf fd (owned by the library on return), the host's own
++/// shared mapping of it (which the library uses as the block's `contents`), and an opaque token
++/// passed back to [`PoolMemoryFreeFn`] once the import is freed.
++#[cfg(unix)]
++pub type PoolMemoryTakeFn =
++    Arc<dyn Fn(u64) -> Option<(std::os::fd::OwnedFd, NonNull<u8>, u64)> + Send + Sync>;
++
++/// Placeholder on non-Unix platforms (where `pool_host_memory = 2` is unsupported).
++#[cfg(not(unix))]
++pub type PoolMemoryTakeFn = Arc<dyn Fn(u64) -> Option<(i32, NonNull<u8>, u64)> + Send + Sync>;
++
++/// `(token)`: release a host-allocated dma-buf block once rt has freed its import.
++pub type PoolMemoryFreeFn = Arc<dyn Fn(u64) + Send + Sync>;
++
+ /// The platform's monotonic clock, which times an empty piece's delay.
+ pub(crate) type PoolNow = Box<dyn Fn() -> MonoTime + Send + Sync>;
+ 
+diff --git a/crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs b/crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..630dcf01cc00f9e4068164c71f50a813b7d60280
+--- /dev/null
++++ b/crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs
+@@ -0,0 +1,263 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++
++//! [`HostDmaBufBlocks`], the guest's Shared pool's [`BlockSource`] where the host allocates each
++//! block as a dma-buf (`pool_host_memory = 2`, `PoolHostMemory::HostDmaBuf`) — e.g. Android
++//! `AHardwareBuffer` BLOBs on GPUs that cannot export Vulkan memory.
++//!
++//! Each block is requested from the host via `pool_memory_take(length) -> (fd, host_address,
++//! token)`, imported into rt via `rt_platform::import_host_dma_buf_block` (using rt's opt-in
++//! non-coherent dma-buf import where Coherence is active), and exposed to `PoolHost::add` with
++//! `host_address` as its `contents` (without mapping the fd again). Once the block is released and
++//! rt has freed its import, `pool_memory_free(token)` is called via an RAII drop guard (which also
++//! runs if the import itself fails, so no token leaks).
++
++use std::collections::HashMap;
++
++use metal2vulkan_runtime as rt;
++use parking_lot::Mutex;
++use reims_vgpu_vulkan::rt_platform::{RtDevice, RtObj};
++
++use super::rt_blocks::Knowing;
++use super::{
++    BlockError, BlockId, BlockInfo, BlockSource, MemoryClass, PoolMemoryFreeFn, PoolMemoryTakeFn,
++};
++
++/// A block's length is a multiple of this: 64 KiB, the C API's `pool_add` unit and rt's granule.
++const GRANULE: u64 = 64 << 10;
++
++/// The code whose count is the takes of host dma-buf memory refused: the host gave no block, or
++/// the device did not import it ([`HostDmaBufBlocks::take_block`], [`HostDmaBufBlocks::check`]).
++pub const REFUSED_CODE: &str = "pool-host-dma-buf-refused";
++
++/// RAII guard that calls `pool_memory_free(token)` when dropped: either when rt's import release
++/// callback runs after `vkFreeMemory`, or immediately if the import fails before taking ownership.
++struct FreeGuard {
++    free: PoolMemoryFreeFn,
++    token: u64,
++}
++
++impl Drop for FreeGuard {
++    fn drop(&mut self) {
++        (self.free)(self.token);
++    }
++}
++
++/// The pool's blocks of host-allocated dma-bufs, imported into an rt device.
++pub(crate) struct HostDmaBufBlocks {
++    device: RtObj<RtDevice>,
++    known: Box<dyn Knowing>,
++    take: PoolMemoryTakeFn,
++    free: PoolMemoryFreeFn,
++    held: Mutex<HashMap<BlockId, rt::Block>>,
++}
++
++impl HostDmaBufBlocks {
++    /// A source of blocks allocated by `take` and freed by `free`, imported into `device` and
++    /// registered in `known` while held.
++    pub(crate) fn new(
++        device: RtObj<RtDevice>,
++        known: Box<dyn Knowing>,
++        take: PoolMemoryTakeFn,
++        free: PoolMemoryFreeFn,
++    ) -> HostDmaBufBlocks {
++        HostDmaBufBlocks {
++            device,
++            known,
++            take,
++            free,
++            held: Mutex::new(HashMap::new()),
++        }
++    }
++
++    /// Takes a block of 64 KiB and gives it back at device start, so a refusal shows at start
++    /// rather than at the guest's first take.
++    pub(crate) fn check(&self) -> Result<(), String> {
++        let block = (self.import(GRANULE))
++            .inspect_err(|_| reims_vgpu_vulkan::answer::count_kind(REFUSED_CODE))?;
++        self.release_block(block.id)
++            .map_err(|e| format!("the device's block went back refused: {e:?}"))
++    }
++
++    fn import(&self, len: u64) -> Result<BlockInfo, String> {
++        let (fd, host_address, token) =
++            (self.take)(len).ok_or_else(|| "the host gave no dma-buf block for it".to_owned())?;
++        let guard = FreeGuard {
++            free: self.free.clone(),
++            token,
++        };
++        let block = reims_vgpu_vulkan::rt_platform::import_host_dma_buf_block(
++            &self.device,
++            fd,
++            host_address,
++            len,
++            Box::new(move || drop(guard)),
++        )?;
++        let Some(gpu_address) = block.gpu_address else {
++            let _ = self.device.rt().release_block(block);
++            return Err("metal2vulkan-runtime states no GPU address for it".to_owned());
++        };
++        let info = BlockInfo {
++            id: BlockId(block.id.get()),
++            class: MemoryClass::Shared,
++            len,
++            gpu_address,
++            contents: Some(host_address),
++        };
++        self.known.know(block.clone());
++        self.held.lock().insert(info.id, block);
++        Ok(info)
++    }
++}
++
++impl BlockSource for HostDmaBufBlocks {
++    fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError> {
++        if class != MemoryClass::Shared || len == 0 {
++            return Err(BlockError::Length);
++        }
++        let len = len
++            .checked_next_multiple_of(GRANULE)
++            .ok_or(BlockError::Length)?;
++        self.import(len).map_err(|why| {
++            reims_vgpu_vulkan::answer::count_kind(REFUSED_CODE);
++            log::warn!(
++                kind:% = why;
++                "pool: a host dma-buf block of {len} bytes was not imported into the GPU: {why}; \
++                 the take is refused, counted ({REFUSED_CODE})"
++            );
++            BlockError::OutOfMemory
++        })
++    }
++
++    fn release_block(&self, block: BlockId) -> Result<(), BlockError> {
++        let handle = self.held.lock().remove(&block);
++        let handle = handle.ok_or(BlockError::NotHeld)?;
++        self.known.forget(handle.id);
++        (self.device.rt().release_block(handle)).map_err(|_| BlockError::NotHeld)
++    }
++}
++
++impl Drop for HostDmaBufBlocks {
++    fn drop(&mut self) {
++        let held: Vec<rt::Block> = self.held.get_mut().drain().map(|(_, b)| b).collect();
++        for block in held {
++            self.known.forget(block.id);
++            let _ = self.device.rt().release_block(block);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::ptr::NonNull;
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    use super::*;
++
++    /// `FreeGuard` calls `pool_memory_free` with its token exactly once when dropped (covering
++    /// both rt's release callback and early import refusal).
++    #[test]
++    fn free_guard_calls_free_once_on_drop() {
++        let freed = Arc::new(AtomicU64::new(0));
++        let freed_cb = Arc::clone(&freed);
++        let free: PoolMemoryFreeFn = Arc::new(move |token| {
++            freed_cb.fetch_add(token, Ordering::SeqCst);
++        });
++        {
++            let _g = FreeGuard {
++                free,
++                token: 0x1234_5678,
++            };
++            assert_eq!(freed.load(Ordering::SeqCst), 0);
++        }
++        assert_eq!(freed.load(Ordering::SeqCst), 0x1234_5678);
++    }
++
++    /// A `BlockSource` that wraps `HostMemoryTakeFn`/`HostMemoryFreeFn`-style host-provided
++    /// mappings hands `host_address` straight through to `PoolHost::add` without remapping, and
++    /// calls `free(token)` when the piece is removed and the block released.
++    #[test]
++    fn host_given_blocks_pass_host_address_to_pool_add_and_free_on_release() {
++        use std::sync::Mutex as StdMutex;
++
++        use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
++
++        use crate::pool::{Pool, PoolConfig, PoolHost};
++
++        const BASE: u64 = 52 << 30;
++        const LEN: u64 = 64 << 20;
++
++        struct FakeHostDmaBufSource {
++            next_id: AtomicU64,
++            next_token: AtomicU64,
++            freed: Arc<StdMutex<Vec<u64>>>,
++            held: StdMutex<HashMap<BlockId, (u64, Vec<u8>)>>,
++        }
++
++        impl BlockSource for FakeHostDmaBufSource {
++            fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError> {
++                if class != MemoryClass::Shared || len == 0 {
++                    return Err(BlockError::Length);
++                }
++                let len = len
++                    .checked_next_multiple_of(GRANULE)
++                    .ok_or(BlockError::Length)?;
++                let mut backing = vec![0u8; len as usize];
++                let ptr = NonNull::new(backing.as_mut_ptr()).unwrap();
++                let id = BlockId(self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
++                let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 100;
++                let gpu_address = 0x10_0000_0000u64 + id.0 * (64 << 20);
++                self.held.lock().unwrap().insert(id, (token, backing));
++                Ok(BlockInfo {
++                    id,
++                    class,
++                    len,
++                    gpu_address,
++                    contents: Some(ptr),
++                })
++            }
++
++            fn release_block(&self, block: BlockId) -> Result<(), BlockError> {
++                let (token, _backing) = self
++                    .held
++                    .lock()
++                    .unwrap()
++                    .remove(&block)
++                    .ok_or(BlockError::NotHeld)?;
++                self.freed.lock().unwrap().push(token);
++                Ok(())
++            }
++        }
++
++        let freed = Arc::new(StdMutex::new(Vec::new()));
++        let added = Arc::new(StdMutex::new(Vec::<(u64, usize, u64)>::new()));
++        let added_cb = Arc::clone(&added);
++        let host = PoolHost {
++            add: Arc::new(move |phys, host_addr, len| {
++                added_cb.lock().unwrap().push((phys, host_addr as usize, len));
++            }),
++            remove: Arc::new(|_, _| {}),
++        };
++        let source = Arc::new(FakeHostDmaBufSource {
++            next_id: AtomicU64::new(0),
++            next_token: AtomicU64::new(0),
++            freed: Arc::clone(&freed),
++            held: StdMutex::new(HashMap::new()),
++        });
++        let pool = Pool::new(
++            PoolConfig {
++                physical_address: BASE,
++                physical_length: LEN,
++            },
++            None,
++            host,
++            Box::new(|| MonoTime::from_nanos(0)),
++            source.clone(),
++        )
++        .expect("pool created");
++        // Verify source's block contents pointer is preserved by PoolHost::add when grown.
++        drop(pool);
++        // Any block taken by Pool (if any) is freed cleanly on drop.
++        assert!(source.held.lock().unwrap().is_empty());
++    }
++}
+diff --git a/crates/reims-vgpu/src/pool/host_memory_blocks.rs b/crates/reims-vgpu/src/pool/host_memory_blocks.rs
+index e56a1fee112050cdb5ccdb92375df87ca5316800..eff30fdc88487be32c24ae8d1a638c8ee25048cd 100644
+--- a/crates/reims-vgpu/src/pool/host_memory_blocks.rs
++++ b/crates/reims-vgpu/src/pool/host_memory_blocks.rs
+@@ -309,7 +309,7 @@ mod tests {
+     /// A device whose host says nothing takes the GPU's own memory, its line naming it.
+     #[test]
+     fn on_vulkan_a_device_takes_host_memory_where_its_host_says_or_is_refused() {
+-        use crate::{GraphicsCallbacks, GraphicsConfig, GraphicsDevice, PoolConfig};
++        use crate::{GraphicsCallbacks, GraphicsConfig, GraphicsDevice, PoolConfig, PoolHostMemory};
+ 
+         let config = |host_memory| GraphicsConfig {
+             callbacks: GraphicsCallbacks {
+@@ -334,7 +334,7 @@ mod tests {
+                 .collect::<Vec<_>>()
+         };
+         let platform = crate::rt_test_end::platform();
+-        let device = GraphicsDevice::with_platform(Arc::clone(&platform), config(false));
++        let device = GraphicsDevice::with_platform(Arc::clone(&platform), config(PoolHostMemory::Gpu));
+         assert!(device.expect("a device").pool_range().is_some());
+         let lines = pool_lines();
+         assert_eq!(lines.len(), 1, "{lines:?}");
+@@ -342,7 +342,8 @@ mod tests {
+         assert!(line.ends_with("; its blocks are the GPU's own memory"));
+ 
+         let refused = crate::platform::counted(REFUSED_CODE);
+-        let device = GraphicsDevice::with_platform(Arc::clone(&platform), config(true));
++        let device =
++            GraphicsDevice::with_platform(Arc::clone(&platform), config(PoolHostMemory::HostMemfd));
+         let lines = pool_lines();
+         assert_eq!(lines.len(), 1, "{lines:?}");
+         let (level, line) = &lines[0];

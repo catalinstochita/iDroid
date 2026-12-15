@@ -33,3 +33,4 @@ reims-vgpu-c-answer-HEAP_TEXTURE_SIZE_AND_ALIGN-dire.patch
 copied-skip-merge_back-on-read-only-shader-buffers-a.patch
 Declaring-an-escaped-import-alone-takes-no-cache-mai.patch
 Android-run-command-buffer-decoders-at-render-priori.patch
+Add-host-allocated-dma-buf-pool-block-source-pool_ho.patch

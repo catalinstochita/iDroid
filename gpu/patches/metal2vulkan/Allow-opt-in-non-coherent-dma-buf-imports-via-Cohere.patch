@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Catalin Stochita <stochitacatalin@gmail.com>
+Date: Tue, 15 Dec 2026 20:41:21 +0200
+Subject: [PATCH] Allow opt-in non-coherent dma-buf imports via Coherence
+
+Add Device::import_dma_buf_non_coherent (and dma_buf_type_for with
+allow_non_coherent), allowing callers on devices whose Shared type is
+not host-coherent (holding a Coherence) to opt in to importing a dma-buf
+into a HOST_VISIBLE | HOST_CACHED non-coherent memory type mapped by the
+runtime (vk_mapped: true) and maintained by Coherence's
+vkFlushMappedMemoryRanges / vkInvalidateMappedMemoryRanges.
+
+Plain Device::import_dma_buf retains the existing ImportCoherence
+refusal for callers that do not opt in. Update coherence.rs's doc
+comment to reflect the Mali-G78 r38p0 / SM-G998B measurement showing
+that cache maintenance on the importer's own vkMapMemory view keeps
+another process's cached mapping of the same dma-buf coherent without
+losing concurrent writes, and add a unit test for dma_buf_type_for.
+
+Upstream-Status: Pending
+Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/coherence.rs  | 20 +++--
+ crates/metal2vulkan-runtime/src/import.rs     | 80 +++++++++++++++++--
+ crates/metal2vulkan-runtime/src/memory.rs     | 39 ++++++---
+ .../metal2vulkan-runtime/src/tests/import.rs  | 58 ++++++++++++++
+ 4 files changed, 169 insertions(+), 28 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index cfd1a2abef0cfd558842fade58e7ede1f26fd685..99af20af0aa0b81cd1bfc5bc2750810bfa5e749a 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -52,14 +52,18 @@
+ //! A command buffer can thus declare a heap covering guest pages and bind a buffer in it
+ //! without paying for cache maintenance on the rest of the heap.
+ //!
+-//! Ranges are of the pool's Shared allocations, the runtime's own, and any non-coherent
+-//! host-pointer imports (`Own::Import { vk_mapped: true }`), which the runtime maps whole,
+-//! widened to whole multiples of the device's `nonCoherentAtomSize`: within a block, since a pool
+-//! block starts and ends at multiples of 64 KiB and a host-pointer import is mapped whole from 0
+-//! to its allocation size (so `Range::widened` clamps to `memory.len`). A coherent pointer import
+-//! is never mapped or flushed, and on a device that holds a [`Coherence`] the runtime imports no
+-//! dma-buf (`crate::import`), whose pages the consumer writes through its own cached mapping,
+-//! which no flush reaches.
++//! Ranges are of the pool's Shared allocations, the runtime's own, and any non-coherent imports
++//! mapped by the runtime (`Own::Import { vk_mapped: true }`: host-pointer imports and opt-in
++//! non-coherent dma-buf imports via `Device::import_dma_buf_non_coherent`), which the runtime maps
++//! whole, widened to whole multiples of the device's `nonCoherentAtomSize`: within a block, since
++//! a pool block starts and ends at multiples of 64 KiB and an import is mapped whole from 0 to its
++//! allocation size (so `Range::widened` clamps to `memory.len`). A coherent import is never mapped
++//! or flushed. Plain `Device::import_dma_buf` keeps its `ImportCoherence` refusal on a device with
++//! a [`Coherence`]; on arm64 (PIPT data caches, measured on Mali-G78 r38p0 / SM-G998B with
++//! AHardwareBuffer dma-bufs), `vkFlushMappedMemoryRanges` and `vkInvalidateMappedMemoryRanges` on
++//! the importer's own `vkMapMemory` view do reach lines dirtied through another process's cached
++//! mapping of the same dma-buf and lose no concurrent writes, so callers that opt in via
++//! `Device::import_dma_buf_non_coherent` join these ranges.
+ //! Each call is counted, with its bytes, in [`Metrics`](crate::Metrics)'s `shared_flushes`,
+ //! `shared_flushed_bytes`, `shared_invalidates` and `shared_invalidated_bytes`; a call that fails
+ //! in `shared_coherence_failures`. Each flush's bytes are counted once more by its [`Point`], so
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..5ca0d05af46540527c60472e401ebca7c5a98f82 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -110,6 +110,8 @@ pub(crate) struct Imports {
+ pub(crate) struct DmaBufTypes {
+     /// The host-visible and host-coherent types, one bit each.
+     pub(crate) coherent: u32,
++    /// The host-visible and host-cached types, one bit each.
++    pub(crate) host_cached: u32,
+     /// The device-local types, one bit each.
+     pub(crate) device_local: u32,
+     /// For each type, the types of its heap, one bit each; 0 past the device's types.
+@@ -136,6 +138,9 @@ impl DmaBufTypes {
+         });
+         DmaBufTypes {
+             coherent: with(COHERENT),
++            host_cached: with(
++                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
++            ),
+             device_local: with(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+             heaps,
+         }
+@@ -565,7 +570,28 @@ pub(crate) fn dma_buf_type(
+     listed: u32,
+     types: &DmaBufTypes,
+ ) -> Result<u32, Limit> {
+-    if !shared_coherent {
++    dma_buf_type_for(handle, shared_coherent, offered, listed, types, false).map(|(index, _)| index)
++}
++
++/// The dma-buf rule with opt-in non-coherent fallback (`allow_non_coherent`).
++///
++/// When `shared_coherent` holds (the device has no `Coherence`), applies the standard coherent
++/// rule and returns `(index, false)`. When `!shared_coherent` and `!allow_non_coherent`, refuses
++/// with [`Limit::ImportCoherence`]. When `!shared_coherent` and `allow_non_coherent`, tries the
++/// standard coherent rule first (`vk_mapped = false`), and otherwise falls back to the first
++/// offered, listed `HOST_VISIBLE | HOST_CACHED` type with `vk_mapped = true` so `Coherence`
++/// maintains it via `vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges` on the
++/// runtime's own mapping.
++#[cfg(unix)]
++pub(crate) fn dma_buf_type_for(
++    handle: ImportHandle,
++    shared_coherent: bool,
++    offered: u32,
++    listed: u32,
++    types: &DmaBufTypes,
++    allow_non_coherent: bool,
++) -> Result<(u32, bool), Limit> {
++    if !shared_coherent && !allow_non_coherent {
+         return Err(Limit::ImportCoherence { handle });
+     }
+     let refused = Limit::ImportType {
+@@ -579,13 +605,21 @@ pub(crate) fn dma_buf_type(
+     };
+     let lead = 1 << first;
+     if listed & types.coherent & lead != 0 {
+-        return Ok(first);
++        return Ok((first, false));
+     }
+-    if types.device_local & lead == 0 {
+-        return Err(refused);
++    if types.device_local & lead != 0 {
++        let taken = offered & listed & types.coherent & types.device_local & heap;
++        if taken != 0 {
++            return Ok((taken.trailing_zeros(), false));
++        }
++    }
++    if !shared_coherent && allow_non_coherent {
++        let cached = offered & listed & types.host_cached;
++        if cached != 0 {
++            return Ok((cached.trailing_zeros(), true));
++        }
+     }
+-    let taken = offered & listed & types.coherent & types.device_local & heap;
+-    (taken != 0).then(|| taken.trailing_zeros()).ok_or(refused)
++    Err(refused)
+ }
+ 
+ /// The host-memory rule: the first type the pointer's query `offered` that the buffer's
+@@ -683,6 +717,35 @@ impl Device {
+         fd: std::os::fd::OwnedFd,
+         len: u64,
+         release: Option<Box<dyn FnOnce() + Send>>,
++    ) -> Result<(Block, u32), Error> {
++        self.import_dma_buf_inner(fd, len, release, false)
++    }
++
++    /// Like [`Device::import_dma_buf`], but on a device whose Shared memory type is not
++    /// host-coherent (one that holds a `Coherence`) it opts in to importing into a host-visible,
++    /// host-cached non-coherent memory type mapped by the runtime (`vk_mapped: true`) and
++    /// maintained by `Coherence`'s `vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges`.
++    ///
++    /// Intended for callers on architectures with physically indexed data caches (such as arm64
++    /// Android) where cache maintenance on the importer's own mapping keeps another process's
++    /// cached mapping of the same dma-buf coherent.
++    #[cfg(unix)]
++    pub fn import_dma_buf_non_coherent(
++        &self,
++        fd: std::os::fd::OwnedFd,
++        len: u64,
++        release: Option<Box<dyn FnOnce() + Send>>,
++    ) -> Result<(Block, u32), Error> {
++        self.import_dma_buf_inner(fd, len, release, true)
++    }
++
++    #[cfg(unix)]
++    fn import_dma_buf_inner(
++        &self,
++        fd: std::os::fd::OwnedFd,
++        len: u64,
++        release: Option<Box<dyn FnOnce() + Send>>,
++        allow_non_coherent: bool,
+     ) -> Result<(Block, u32), Error> {
+         use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+         let core = self.core();
+@@ -702,12 +765,13 @@ impl Device {
+         let offered = properties.memory_type_bits;
+         let shared_coherent = core.coherence.is_none();
+         let listed = needs.memory_type_bits;
+-        let index = dma_buf_type(
++        let (index, vk_mapped) = dma_buf_type_for(
+             handle,
+             shared_coherent,
+             offered,
+             listed,
+             &core.imports.dma_buf_types,
++            allow_non_coherent,
+         )
+         .map_err(Error::Limit)?;
+         check_size(handle, len, &needs)?;
+@@ -735,7 +799,7 @@ impl Device {
+         let own = Own::Import {
+             handle,
+             memory_type: index,
+-            vk_mapped: false,
++            vk_mapped,
+         };
+         match unsafe { memory::import(core, &info, handle.vk(), None, own) } {
+             Ok(memory) => {
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..4bc73853dd20f76a52fd69c049c8c8ba0dc40518 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -3979,6 +3979,7 @@ pub(crate) unsafe fn import(
+         }));
+     }
+     let (id, allocation) = core.pool.own_numbers();
++    let mut mapping = mapping;
+     if matches!(
+         own,
+         Own::Import {
+@@ -3997,18 +3998,32 @@ pub(crate) unsafe fn import(
+                 }));
+             }
+         };
+-        // Require the driver to map the imported host pages in-place at the caller's pointer
+-        // rather than a separate bounce mapping so vkFlushMappedMemoryRanges /
+-        // vkInvalidateMappedMemoryRanges cover accesses through the caller's pointer and any
+-        // shared-page alias (e.g. a cross-process memfd mapping on PIPT caches).
+-        if !mapping.is_some_and(|m| m.get().as_ptr().cast() == mapped) {
+-            // SAFETY: `memory` was just mapped above and nothing uses it yet.
+-            unsafe { device.unmap_memory(memory) };
+-            return Err(undo(Error::Limit(Limit::ImportType {
+-                handle: crate::ImportHandle::HostMemory,
+-                offered: 1 << info.memory_type_index,
+-                listed: 1 << info.memory_type_index,
+-            })));
++        if let Some(expected) = mapping {
++            // Require the driver to map the imported host pages in-place at the caller's pointer
++            // rather than a separate bounce mapping so vkFlushMappedMemoryRanges /
++            // vkInvalidateMappedMemoryRanges cover accesses through the caller's pointer and any
++            // shared-page alias (e.g. a cross-process memfd mapping on PIPT caches).
++            if expected.get().as_ptr().cast() != mapped {
++                // SAFETY: `memory` was just mapped above and nothing uses it yet.
++                unsafe { device.unmap_memory(memory) };
++                return Err(undo(Error::Limit(Limit::ImportType {
++                    handle: crate::ImportHandle::HostMemory,
++                    offered: 1 << info.memory_type_index,
++                    listed: 1 << info.memory_type_index,
++                })));
++            }
++        } else {
++            // Non-coherent dma-buf import: retain the driver's mapping so Coherence flushes and
++            // invalidates its ranges.
++            let Some(non_null) = NonNull::new(mapped.cast::<u8>()) else {
++                // SAFETY: `memory` was just mapped above and nothing uses it yet.
++                unsafe { device.unmap_memory(memory) };
++                return Err(undo(Error::Vulkan {
++                    call: "vkMapMemory",
++                    result: vk::Result::ERROR_MEMORY_MAP_FAILED,
++                }));
++            };
++            mapping = Some(Mapping::new(non_null));
+         }
+     }
+     let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+diff --git a/crates/metal2vulkan-runtime/src/tests/import.rs b/crates/metal2vulkan-runtime/src/tests/import.rs
+index c41822beeeed7f203eb090a9ec8db7e2042def6b..55c3115802a12cb097d0eb8b910cf9ef99fa05c7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/import.rs
++++ b/crates/metal2vulkan-runtime/src/tests/import.rs
+@@ -347,6 +347,64 @@ fn host_memory_falls_back_to_non_coherent_when_coherence_is_active() {
+     );
+ }
+ 
++/// Opt-in non-coherent dma-buf selection (`dma_buf_type_for`): without opt-in, a device holding
++/// a `Coherence` (`shared_coherent = false`) refuses with `ImportCoherence`; with opt-in, it
++/// selects a coherent type when offered (`vk_mapped = false`) and otherwise falls back to a
++/// host-visible, host-cached type (`vk_mapped = true`). On a coherent device (`shared_coherent =
++/// true`), non-coherent types are never taken even with opt-in.
++#[cfg(unix)]
++#[test]
++fn dma_buf_non_coherent_selects_host_cached_when_coherence_is_active() {
++    use crate::import::{dma_buf_type_for, DmaBufTypes};
++    use ash::vk;
++
++    let kind = |flags| vk::MemoryType {
++        property_flags: flags,
++        heap_index: 0,
++    };
++    let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
++    let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
++    let hc = vk::MemoryPropertyFlags::HOST_COHERENT;
++    let hca = vk::MemoryPropertyFlags::HOST_CACHED;
++    // Mali-G78 layout (SM-G998B): type 0 = 0x7 (DEV|HVIS|HCOH), type 1 = 0xb (DEV|HVIS|HCACH).
++    let mali = DmaBufTypes::of(&[kind(dl | hv | hc), kind(dl | hv | hca), kind(dl)]);
++    let handle = ImportHandle::DmaBuf;
++
++    // Without opt-in on a non-coherent device: ImportCoherence.
++    assert_eq!(
++        dma_buf_type_for(handle, false, 0b10, 0b11, &mali, false),
++        Err(Limit::ImportCoherence { handle })
++    );
++    // With opt-in on a non-coherent device, only type 1 (cached, non-coherent) offered: (1, true).
++    assert_eq!(
++        dma_buf_type_for(handle, false, 0b10, 0b11, &mali, true),
++        Ok((1, true))
++    );
++    // With opt-in on a non-coherent device, coherent type 0 offered: prefers coherent (0, false).
++    assert_eq!(
++        dma_buf_type_for(handle, false, 0b11, 0b11, &mali, true),
++        Ok((0, false))
++    );
++    // With opt-in on a coherent device (`shared_coherent = true`): non-coherent type 1 is refused.
++    assert_eq!(
++        dma_buf_type_for(handle, true, 0b10, 0b11, &mali, true),
++        Err(Limit::ImportType {
++            handle,
++            offered: 0b10,
++            listed: 0b11,
++        })
++    );
++    // Never picks a non-host-cached type (e.g. device-local only type 2).
++    assert_eq!(
++        dma_buf_type_for(handle, false, 0b100, 0b111, &mali, true),
++        Err(Limit::ImportType {
++            handle,
++            offered: 0b100,
++            listed: 0b111,
++        })
++    );
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ pub(crate) mod on_device {
+     use crate::memory::Release;
