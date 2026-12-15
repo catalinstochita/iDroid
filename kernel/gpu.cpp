@@ -935,6 +935,22 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
 
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
+                                 uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
+                                 uint64_t signal_name, uint64_t signal_value) {
+  uint64_t out = 0;
+  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
+                                                       wait_value, timeout_ms, signal_name, signal_value}, &out);
+  if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
+  // A lost reply may follow a completed present. Do not replay it.
+  if (result != 0 || !out) {
+    // Recheck the producer before the panel reads the surface.
+    event_wait(wait_name, wait_value, timeout_ms);
+    return gpulink::SwapResult::Panel;
+  }
+  return static_cast<gpulink::SwapResult>(out);
+}
+
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;
   const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;

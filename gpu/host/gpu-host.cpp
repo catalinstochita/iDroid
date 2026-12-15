@@ -544,6 +544,21 @@ class Host {
         case gpulink::kEventSignal:
           rp.result = display_signal(rq.in[0], rq.in[1]);
           break;
+        case gpulink::kSwap: {
+          if (rq.scalars_in != 8 || !rq.in[0] || rq.in[0] > UINT32_MAX || rq.in[5] > UINT32_MAX) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          uint64_t now = 0;
+          rp.scalars_out = 1;
+          rp.out[0] = static_cast<uint64_t>(gpulink::run_swap(
+              [&] { return display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now) == kIOReturnSuccess; },
+              [&](uint64_t* copied) {
+                return present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2]) == kIOReturnSuccess;
+              },
+              [&] { return display_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess; }));
+          break;
+        }
         case gpulink::kPresent:
           rp.scalars_out = 1;
           rp.result = present(static_cast<uint32_t>(rq.in[0]), &rp.out[0], rq.scalars_in > 1 ? rq.in[1] : 0,
