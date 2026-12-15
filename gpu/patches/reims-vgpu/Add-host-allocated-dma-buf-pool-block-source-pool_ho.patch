@@ -34,9 +34,9 @@ Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
  crates/reims-vgpu/src/platform.rs             |  15 +
  crates/reims-vgpu/src/platform/rt.rs          |  30 ++
  crates/reims-vgpu/src/pool.rs                 |  19 ++
- .../src/pool/host_dma_buf_blocks.rs           | 290 ++++++++++++++++++
+ .../src/pool/host_dma_buf_blocks.rs           | 295 ++++++++++++++++++
  .../reims-vgpu/src/pool/host_memory_blocks.rs |   7 +-
- 17 files changed, 691 insertions(+), 52 deletions(-)
+ 17 files changed, 696 insertions(+), 52 deletions(-)
  create mode 100644 crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs
 
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
@@ -846,10 +846,10 @@ index 61b72be9a82c818ab02e70a073b0f8030a211a57..fad7b6b38fbc80751e36ca71acba6158
  
 diff --git a/crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs b/crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c1f3f0a7a74f2fcd4888b557f8384b4ece43678e
+index 0000000000000000000000000000000000000000..a59db6a3573d24ccc1591fae28df32bb97ee922a
 --- /dev/null
 +++ b/crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,295 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +
 +//! [`HostDmaBufBlocks`], the guest's Shared pool's [`BlockSource`] where the host allocates each
@@ -1057,8 +1057,13 @@ index 0000000000000000000000000000000000000000..c1f3f0a7a74f2fcd4888b557f8384b4e
 +                let len = len
 +                    .checked_next_multiple_of(GRANULE)
 +                    .ok_or(BlockError::Length)?;
-+                let mut backing = vec![0u8; len as usize];
-+                let ptr = NonNull::new(backing.as_mut_ptr()).unwrap();
++                // Overallocate and select a 64 KiB-aligned interior pointer (host page aligned on
++                // both 4 KiB and 16 KiB/64 KiB kernels) while keeping the Vec alive.
++                let align = GRANULE as usize;
++                let mut backing = vec![0u8; len as usize + align];
++                let base = backing.as_mut_ptr() as usize;
++                let offset = (align - (base % align)) % align;
++                let ptr = NonNull::new(backing[offset..].as_mut_ptr()).unwrap();
 +                let id = BlockId(self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
 +                let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 100;
 +                let gpu_address = 0x10_0000_0000u64 + id.0 * (64 << 20);
