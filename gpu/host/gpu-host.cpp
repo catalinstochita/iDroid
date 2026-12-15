@@ -463,8 +463,28 @@ class Host {
     return true;
   }
 
+  // Per display connection, in milliseconds. -v separates time waiting for the
+  // producer from the window copy and posting the release.
+  struct SwapTimes {
+    double since = 0, wait = 0, copy = 0, release = 0;
+    unsigned count = 0;
+
+    void note(double start, double ready, double copied, double end) {
+      if (!count) since = start;
+      wait += ready - start;
+      copy += copied - ready;
+      release += end - copied;
+      if (++count < 2 || end - since < 1000) return;
+      say("swaps: %u frames, mean wait %.2f ms, copy %.2f ms, release %.2f ms",
+          count, wait / count, copy / count, release / count);
+      *this = {};
+    }
+  };
+
   // One connection, to its end.
   void serve(int fd) {
+    bool display = false;
+    SwapTimes swaps;
     Client* client = nullptr;
     auto peer = peers_.add(fd);
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
@@ -549,14 +569,30 @@ class Host {
             rp.result = kIOReturnBadArgument;
             break;
           }
+          // The display connection arrives after the startup thread scan.
+          // Place its worker once, like the service and display relay threads.
+          if (!display) {
+            display = true;
+            pthread_setname_np(pthread_self(), "display-link-rx");
+            perf_.boost_tid(static_cast<int32_t>(syscall(SYS_gettid)), -8, true);
+          }
           uint64_t now = 0;
+          const double start = g_verbose ? trace_now_ms() : 0;
+          double ready = 0, copied_at = 0;
           rp.scalars_out = 1;
-          rp.out[0] = static_cast<uint64_t>(gpulink::run_swap(
+          const auto result = gpulink::run_swap(
               [&] { return display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now) == kIOReturnSuccess; },
               [&](uint64_t* copied) {
+                if (g_verbose) ready = trace_now_ms();
                 return present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2]) == kIOReturnSuccess;
               },
-              [&] { return display_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess; }));
+              [&] {
+                if (g_verbose) copied_at = trace_now_ms();
+                return display_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess;
+              });
+          rp.out[0] = static_cast<uint64_t>(result);
+          if (g_verbose && result == gpulink::SwapResult::Released)
+            swaps.note(start, ready, copied_at, trace_now_ms());
           break;
         }
         case gpulink::kPresent:
