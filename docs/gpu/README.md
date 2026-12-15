@@ -31,3 +31,7 @@ drivers). For build instructions, architecture overview, and test commands, see
   root, `gpu-host`'s performance hint session (83–93 frames a second on a Home Screen drag
   without it, 100–109 with it), the fewer bytes synced and copied in per frame (announced
   host writes), and the D-Series on the Pixel 10 Pro (101–109 on the same drags).
+- [The Shared pool on Android: `gpu-host` and `ikernel` as its host](shared-pool.md) — how
+  `gpu-host` allocates `AHardwareBuffer` BLOBs as dma-bufs (`pool_host_memory = 2`), imports them
+  into `metal2vulkan-runtime` under `Coherence` maintenance, and maps them into guest processes
+  in `ikernel` over `SCM_RIGHTS`.
