@@ -152,6 +152,11 @@ static void hint_init_for_tid(int32_t tid) {
   if (g_hint_session) {
     g_hint_applied_ns = target;
     LOGI("display link: ADPF hint session active (target %lld ns)", (long long)target);
+  } else {
+    // A rate of -1: the power HAL has no hint sessions, for this process or any other.
+    int64_t (*rate)(APerformanceHintManager*) = (int64_t (*)(APerformanceHintManager*))
+        dlsym(RTLD_DEFAULT, "APerformanceHint_getPreferredUpdateRateNanos");
+    LOGI("display link: ADPF hint session refused (preferred rate %lld ns)", rate ? (long long)rate(mgr) : 0LL);
   }
 }
 
