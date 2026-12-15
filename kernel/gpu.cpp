@@ -535,18 +535,14 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     }
   }
   if (selector == kRgfxSelPoolGive && in.size() == 1 && op == gpulink::kMethod) {
-    // Unmap before forwarding the give, so the host never takes back a block this process maps.
-    uint64_t unmap_addr = 0, unmap_len = 0;
-    {
-      std::lock_guard<std::mutex> hold(g_lock);
-      auto it = g_pool_blocks.find(in[0]);
-      if (it != g_pool_blocks.end()) {
-        unmap_addr = it->second.address;
-        unmap_len = it->second.length;
-        g_pool_blocks.erase(it);
-      }
-    }
-    if (unmap_addr) {
+    // Unmap before forwarding the give, under g_lock so a concurrent fork cannot observe an
+    // untracked mapping.
+    std::lock_guard<std::mutex> hold(g_lock);
+    auto it = g_pool_blocks.find(in[0]);
+    if (it != g_pool_blocks.end()) {
+      const uint64_t unmap_addr = it->second.address;
+      const uint64_t unmap_len = it->second.length;
+      g_pool_blocks.erase(it);
       vm::release(unmap_addr, unmap_len);
       memobj::bump_maps_gen();
     }
@@ -581,38 +577,62 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     return rp.result;
   }
   if (rp.pool_map_size != 0) {
+    // Return a block whose mapping failed only on the same client generation; if that client
+    // already ended, its host-side close reclaims all of its pool blocks.
     auto give_back_pool = [&] {
-      std::vector<uint64_t> give_in = {rp.pool_offset};
-      std::vector<uint64_t> give_out;
-      std::vector<uint8_t> give_sout;
-      host_method(kRgfxSelPoolGive, give_in, "", 0, give_out, give_sout, gpulink::kMethod);
+      uint32_t give_gen = 0;
+      int gfd = take_connection(&give_gen, true);
+      if (gfd < 0) return;
+      if (give_gen != generation) {
+        give_connection(gfd, give_gen, true);
+        return;
+      }
+      gpulink::Request grq{};
+      grq.magic = gpulink::kMagic;
+      grq.op = gpulink::kMethod;
+      grq.selector = kRgfxSelPoolGive;
+      grq.scalars_in = 1;
+      grq.in[0] = rp.pool_offset;
+      gpulink::Reply grp{};
+      std::vector<uint8_t> gsout;
+      const bool ok = exchange(gfd, grq, nullptr, grp, gsout);
+      give_connection(gfd, give_gen, ok);
     };
     if (!g_host_pool || !gpulink::has_pool_block(rp, pool_fd)) {
       if (pool_fd >= 0) ::close(pool_fd);
       give_back_pool();
       return kIOReturnNoMemory;
     }
-    uint64_t addr = vm::allocate(rp.pool_map_size);
-    if (!addr || mmap(reinterpret_cast<void*>(addr), rp.pool_map_size, PROT_READ | PROT_WRITE,
-                      MAP_SHARED | MAP_FIXED, pool_fd,
-                      static_cast<off_t>(rp.pool_map_offset)) == MAP_FAILED) {
-      logf("ikernel: no mapping of the GPU pool block at %#llx (%llu bytes, errno %d)",
-           (unsigned long long)rp.pool_offset, (unsigned long long)rp.pool_map_size, errno);
-      if (addr) vm::release(addr, rp.pool_map_size);
-      ::close(pool_fd);
-      give_back_pool();
-      return kIOReturnNoMemory;
-    }
-    ::close(pool_fd);
-    pool_fd = -1;
+    uint64_t addr = 0;
+    bool stale = false;
+    bool mapped = false;
     {
       std::lock_guard<std::mutex> hold(g_lock);
       if (generation != g_generation) {
-        vm::release(addr, rp.pool_map_size);
-        return kIOReturnNotOpen;
+        stale = true;
+      } else {
+        addr = vm::allocate(rp.pool_map_size);
+        if (addr && mmap(reinterpret_cast<void*>(addr), rp.pool_map_size, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_FIXED, pool_fd,
+                         static_cast<off_t>(rp.pool_map_offset)) != MAP_FAILED) {
+          // Never inherit shared GPU pool mappings across fork.
+          (void)madvise(reinterpret_cast<void*>(addr), rp.pool_map_size, MADV_DONTFORK);
+          g_pool_blocks[rp.pool_offset] = {addr, rp.pool_map_size};
+          memobj::bump_maps_gen();
+          mapped = true;
+        } else {
+          logf("ikernel: no mapping of the GPU pool block at %#llx (%llu bytes, errno %d)",
+               (unsigned long long)rp.pool_offset, (unsigned long long)rp.pool_map_size, errno);
+          if (addr) vm::release(addr, rp.pool_map_size);
+        }
       }
-      g_pool_blocks[rp.pool_offset] = {addr, rp.pool_map_size};
-      memobj::bump_maps_gen();
+    }
+    ::close(pool_fd);
+    pool_fd = -1;
+    if (stale) return kIOReturnNotOpen;
+    if (!mapped) {
+      give_back_pool();
+      return kIOReturnNoMemory;
     }
     if (!out.empty()) out[0] = addr;
     return 0;
@@ -805,11 +825,15 @@ void reset() {
   give_back();
 }
 
-void before_fork() { g_plain_lock.lock(); }
+void before_fork() {
+  g_lock.lock();
+  g_plain_lock.lock();
+}
 
 void after_fork(bool child) {
   if (child) close_plain();
   g_plain_lock.unlock();
+  g_lock.unlock();
 }
 
 void reset_after_fork() {

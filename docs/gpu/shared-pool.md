@@ -281,129 +281,20 @@ Steps 1 and 2 go through `work/src/*` on branch `idroid` and `scripts/gpu-source
 3 and 4 are this repository's. Each is about a day's work and can be reviewed on its own. Steps
 3–4 need 1–2 to run, but can be written against the header first.
 
-## A/B results (SM-G998B, 2026-12-15)
+## A/B results on `main` (SM-G998B, 2026-12-15)
 
-Measured on the SM-G998B (`IDROID_TARGET=app`, `--env REIMS_VGPU_LOG=warn,reims_vgpu::summary=debug`)
-with two warm-up runs followed by four alternating `gpu/perf/app-drag.sh home` runs (`pool-ab`
-toggled between `1` and `0`, respawning `SpringBoard` and `backboardd` with a 25 s settle between
-arms). Every post-run screenshot confirmed the Home Screen (no App Switcher flake).
+Upstream `metal2vulkan` and `reims-vgpu` already include unbound-access gating for declared heaps
+(`A-declared-heap-that-no-command-reaches-by-address-i.patch`), `copied_shared` gating on
+`writes_unbound`, and the `DRM_FORMAT_MOD_LINEAR` (`explicit: true`) fallback for `Laid::DmaBuf`
+textures. Together with this PR's AHB BLOB Shared pool host (`pool_host_memory = 2`) and opt-in
+`Device::import_dma_buf_non_coherent`, measured on SM-G998B (Exynos 2100, Mali-G78 r38p0,
+upstream APPS mode with `--gpu-not backboardd`, `--env REIMS_VGPU_LOG=warn,reims_vgpu::summary=debug`,
+toggling `files/pool-ab` between `1` and `0` on the same APK):
 
-| Run | Arm | Temp | App FPS | SF FPS (med / p95) | `gpu-host` CPU (`rvg-walk`) | `SpringBoard` / `backboardd` | `rt copied: writable` (peak 10 s) | `shared_flushed` (peak 10 s) | `shared_invalidated` (peak 10 s) |
-| --- | --- | ---: | ---: | --- | --- | --- | --- | --- | --- |
-| r1 | **Pool ON** | 36.9 °C | 56.1 | 51.1 (16.6 / 33.1 ms) | 39.5% (7.3%) | 37.6% / 51.8% | **0 commits, 0 B (0.0 ms)** | 8.99 GB (389.7 ms) | 6.05 GB (231.0 ms) |
-| r2 | Pool OFF | 36.8 °C | 57.2 | 50.7 (16.6 / 33.2 ms) | 37.1% (8.7%) | 40.4% / 51.2% | 774 commits, 4.35 GB (694.3 ms) | 4.07 GB (156.4 ms) | 58.7 MB (3.7 ms) |
-| r3 | **Pool ON** | 37.3 °C | 56.9 | 52.9 (16.6 / 33.1 ms) | 39.6% (7.3%) | 39.3% / 50.5% | **0 commits, 0 B (0.0 ms)** | 9.72 GB (389.2 ms) | 6.53 GB (235.4 ms) |
-| r4 | Pool OFF | 37.7 °C | 51.2 | 45.8 (16.6 / 33.2 ms) | 44.4% (11.5%) | 46.4% / 57.8% | 573 commits, 3.21 GB (757.9 ms) | 3.00 GB (165.6 ms) | 45.0 MB (4.1 ms) |
-
-Takeaways:
-- **Compare-and-copy eliminated:** `rt copied: writable` dropped from **3.2–4.4 GB / 694–758 ms** per
-  10 s to **0 commits, 0 bytes, 0.000 ms**, and `rt-imports-region` heaps are gone. `rvg-walk` CPU
-  fell from 8.7–11.5% to 7.3%, and SF FPS averaged **52.0 vs. 48.3 FPS** (+3.7 FPS).
-- **Whole-heap flush/invalidate volume is the next lever:** as predicted under *Risks and open
-  questions*, `rt`'s `Coherence` flushes and invalidates entire 2 MiB heaps on every commit that
-  touches them, raising `shared_flushed` from 3.0–4.1 GB (156–166 ms) to 9.0–9.7 GB (389–390 ms) and
-  `shared_invalidated` from 45–59 MB (4 ms) to 6.0–6.5 GB (231–235 ms) — ~460 ms per 10 s of cache
-  maintenance on `m2v-submit`/`m2v-complete`, which offsets most of the `gpu-host` total-CPU win
-  (39.6% vs. 40.8% average). Narrowing `Coherence` flushes/invalidates to the used buffer subranges
-  inside a pool heap is the clear follow-up.
-- **Note on `RGFX_FEATURE_MANAGED_BUFFER_SLABS`:** `RgfxMetalDevice.mm` requires bit 22
-  (`RGFX_FEATURE_MANAGED_BUFFER_SLABS`) alongside `RGFX_FEATURE_POOL` to instantiate
-  `RgfxPoolSlabSource`, so `gpu-host` takes bit 22 whenever the device offers `RGFX_FEATURE_POOL`.
-
-## Ranged heap coherence follow-up (SM-G998B, 2026-12-15)
-
-`Ranges::of` in `metal2vulkan-runtime` (`coherence.rs`) previously iterated over `gpu.blocks` and
-flushed + marked as `written` the entire `block.memory.len` (**16 MiB** for a Shared pool AHB
-piece) whenever an encoder called `use_heap(block_id)` on a sub-block `HEAP_OVER_POOL` heap.
-
-Two changes were added in `gpu/patches/metal2vulkan` and `gpu/patches/reims-vgpu`:
-1. **Sub-block `BlockRange` & `use_heap_range(HeapRange)`:** `RenderCommandEncoder::use_heap_range`
-   and `ComputeCommandEncoder::use_heap_range` record `(block, offset, len)` instead of the whole
-   block, and `reims-vgpu`'s render/compute `UseHeaps` handlers pass `heap.heap_range()`.
-2. **Translator-proven unbound-access gating:** `use_heap_range` only adds the heap subrange to
-   `written` when the command buffer records a shader with `writes_unbound_resources` /
-   `unbound_storage_textures` or an indirect command buffer execution, and only adds it to `reached`
-   when `reads_unbound_resources` or writes are present (bound buffers/textures in the heap are
-   already covered by `kept.buffers`, `kept.textures`, and `writes`). Legacy `use_heap(BlockId)`
-   keeps its unconditional whole-block behavior. `reims-vgpu`'s `summary` line also now reports the
-   coherence flush point breakdown (`shared_reach_flushed_bytes`, `shared_retire_flushed_bytes`,
-   `shared_event_flushed_bytes`, `shared_staging_flushed_bytes`).
-
-Measured on the SM-G998B (`IDROID_TARGET=app`, `--env REIMS_VGPU_LOG=warn,reims_vgpu::summary=debug`)
-with two warm-ups followed by four alternating `gpu/perf/app-drag.sh home` runs (`pool-ab` toggled
-between `1` and `0`, respawning `SpringBoard` and `backboardd` with a 25 s settle between arms;
-every post-run screenshot confirmed the Home Screen):
-
-| Run | Arm | Temp | App FPS | SF FPS (med / p95) | `gpu-host` CPU (`m2v-sub` / `m2v-cmp` / `rvg-walk`) | `SpringBoard` / `backboardd` | `rt copied: writable` (peak 10 s) | `shared_flushed` (peak 10 s: reach / retire / event) | `shared_invalidated` (peak 10 s) |
-| --- | --- | ---: | ---: | --- | --- | --- | --- | --- | --- |
-| r1 | **Pool ON (ranged)** | 38.5 °C | 57.0 | 54.3 (16.6 / 33.1 ms) | 32.3% (3.1% / 3.2% / —) | 33.7% / 49.1% | **0 commits, 0 B (0.0 ms)** | 3.98 GB (143.3 ms: 1.48 / 1.18 / 1.33 GB) | 2.50 GB (78.2 ms) |
-| r2 | Pool OFF | 39.0 °C | 55.1 | 49.7 (16.6 / 33.2 ms) | 46.0% (3.4% / 2.8% / —) | 49.2% / 64.3% | 712 commits, 2.38 GB (596.0 ms) | 2.16 GB (121.3 ms: 2.06 / 0.04 / 0.06 GB) | 99.9 MB (7.3 ms) |
-| r3 | **Pool ON (ranged)** | 38.5 °C | 55.7 | 51.3 (16.6 / 33.3 ms) | 44.2% (4.2% / 4.5% / 7.5%) | 44.8% / 59.3% | **0 commits, 0 B (0.0 ms)** | 4.28 GB (243.9 ms: 1.52 / 1.22 / 1.54 GB) | 2.76 GB (141.6 ms) |
-| r4 | Pool OFF | 38.3 °C | 55.5 | 48.7 (16.6 / 33.3 ms) | 42.1% (3.2% / 2.6% / 9.4%) | 44.9% / 57.5% | 512 commits, 1.55 GB (379.6 ms) | 1.38 GB (80.6 ms: 1.32 / 0.03 / 0.03 GB) | 61.8 MB (4.4 ms) |
-
-Takeaways:
-- **>2× cut in coherence traffic and time vs. whole-block flushes:** `shared_flushed` dropped from
-  **8.99–9.72 GB (389–390 ms)** to **3.98–4.28 GB (143–244 ms)** per 10 s, and `shared_invalidated`
-  dropped from **6.05–6.53 GB (231–235 ms)** to **2.50–2.76 GB (78–142 ms)** — cutting total cache
-  maintenance from **~625 ms** down to **222–385 ms** per 10 s (**~52% reduction**).
-- **Clear net CPU and FPS win over Pool OFF:** **Pool ON (ranged)** averaged **52.8 vs. 49.2 SF FPS**
-  (+3.6 FPS), **38.3% vs. 44.1% `gpu-host` CPU** (-5.8 pp; r1 dropped to 32.3%), and lower guest
-  CPU (**39.3% / 54.2%** vs. **47.1% / 60.9%** for `SpringBoard` / `backboardd`), with zero visual
-  glitches on the Home Screen.
-- **Next lever (`textures_copied_over` / `texture.copied_shared()`):** the remaining **2.50–2.76 GB**
-  of `shared_invalidated` in Pool ON (vs. 62–100 MB in Pool OFF) correlates directly with
-  `textures_copied_over 45–47` (`over-copies 1.10–1.14 GB (imported, dma-buf)`, vs. `6` / `25–41 KB`
-  in Pool OFF). `Ranges::of` unconditionally marks every `texture.copied_shared()` texture's backing
-  buffer as `written` even when the texture is only sampled and never written back; narrowing
-  `copied_shared()` writeback tracking (or avoiding unnecessary `dma-buf` over-copies on pool
-  textures) is the next follow-up.
-
-## In-place `DRM_FORMAT_MOD_LINEAR` dma-buf textures & read-only `copied_shared()` follow-up (SM-G998B, 2026-12-15)
-
-Probing Mali-G78 r38p0 on the SM-G998B showed why all 45–47 Shared-pool textures fell back to
-`OverCause::DmaBuf`: Mali rejects `VK_IMAGE_TILING_LINEAR` for `DMA_BUF_EXT` external images
-(`vkGetPhysicalDeviceImageFormatProperties2` returns `VK_ERROR_FORMAT_NOT_SUPPORTED` and
-`vkCreateImage` returns `VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT`), whereas
-`VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` with `DRM_FORMAT_MOD_LINEAR` (`0`) is supported across
-all tested single-plane formats and usages as non-dedicated `IMPORTABLE` `DMA_BUF_EXT` images
-with the exact same tiling features as `VK_IMAGE_TILING_LINEAR`.
-
-Two follow-up changes (now upstream in `metal2vulkan`) address both:
-1. **`DRM_FORMAT_MOD_LINEAR` fallback for `Laid::DmaBuf` (`texture.rs`):** when `linear_extent`
-   fails for a `DMA_BUF_EXT` import under `VK_IMAGE_TILING_LINEAR` and
-   `VK_EXT_image_drm_format_modifier` is enabled (`core.exports.modifiers`), `check_over` falls
-   back to `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` with `DRM_FORMAT_MOD_LINEAR` (`0`), querying
-   single-plane modifier tiling features (trying `DrmFormatModifierPropertiesList2EXT` with a
-   Vulkan 1.1 `DrmFormatModifierPropertiesListEXT` fallback), chaining
-   `VkImageDrmFormatModifierListCreateInfoEXT` in `linear_info`, and querying layout with
-   `VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT` in `unfit`.
-2. **Narrow `copied_shared()` writeback marking (`coherence.rs`):** `Ranges::of_parts` now only
-   adds `texture.copied_shared()` backing buffers to `written` when `writes_unbound` is set (since
-   explicit writes to copied-over textures already record `held.wrote()` in their encoders, and
-   `over.rs` only emits copy-backs for textures written in `Overs::after`). Read-only copied-over
-   textures remain in `reached` alone.
-
-Measured on the SM-G998B (`IDROID_TARGET=app`, `--env REIMS_VGPU_LOG=warn,reims_vgpu::summary=debug`)
-with warm-ups followed by four alternating `gpu/perf/app-drag.sh home` runs (`pool-ab` toggled
-between `1` and `0`, respawning `SpringBoard` and `backboardd` with a 25 s settle between arms;
-every post-run screenshot confirmed a clean Home Screen with zero visual artifacts):
-
-| Run | Arm | Temp | App FPS | SF FPS (med / p95) | `gpu-host` CPU (`m2v-sub` / `m2v-cmp` / `rvg-walk`) | `SpringBoard` / `backboardd` | `rt copied: writable` (peak 10 s) | `over-copies` (`textures_copied_over`) | `shared_flushed` (peak 10 s: reach / retire / event) | `shared_invalidated` (peak 10 s) |
-| --- | --- | ---: | ---: | --- | --- | --- | --- | --- | --- | --- |
-| r1 | **Pool ON** | 38.3 °C | 54.6 | 47.8 (16.6 / 33.2 ms) | 39.5% (3.8% / 3.9% / 6.2%) | 43.9% / 57.3% | **0 commits, 0 B (0.0 ms)** | **2.54 MB (`pitch`, 4)** | 3.01 GB (150.7 ms: 3.01 / 0 / 0 GB) | **0 B (0.0 ms)** |
-| r2 | Pool OFF | 38.5 °C | 53.5 | 51.7 (16.6 / 33.2 ms) | 45.9% (3.7% / 3.3% / 11.6%) | 46.1% / 60.4% | 720 commits, 4.12 GB (900.4 ms) | 41 KB (`pitch`, 4) | 3.81 GB (191.6 ms: 3.81 / 0 / 0 GB) | **0 B (0.0 ms)** |
-| r3 | **Pool ON** | 38.7 °C | 54.0 | 49.6 (16.6 / 33.5 ms) | 42.0% (4.1% / 4.3% / —) | 44.7% / 60.6% | **0 commits, 0 B (0.0 ms)** | **3.25 MB (`pitch`, 2)** | 3.96 GB (206.7 ms: 3.96 / 0 / 0 GB) | **0 B (0.0 ms)** |
-| r4 | Pool OFF | 38.5 °C | 54.3 | 51.3 (16.6 / 33.2 ms) | 47.1% (3.8% / 3.4% / 12.7%) | 44.1% / 59.1% | 724 commits, 4.46 GB (1015.4 ms) | 45 KB (`pitch`, 4) | 4.14 GB (214.6 ms: 4.14 / 0 / 0 GB) | **0 B (0.0 ms)** |
-
-Takeaways:
-- **GPU-side `dma-buf` over-copies eliminated:** `textures_copied_over` dropped from **45–47** down
-  to **2–4** (matching Pool OFF's 4), and `over-copies` dropped from **1.10–1.14 GB (`dma-buf`)**
-  to **2.54–3.25 MB (`pitch` only, 0 B `dma-buf`)** per 10 s — a **~350–450× reduction**.
-- **Redundant retirement & event invalidates eliminated:** `shared_invalidated`,
-  `shared_retire_flushed_bytes`, and `shared_event_flushed_bytes` all dropped to **0 B (0.0 ms)** in
-  both arms (down from **2.50–2.76 GB / 78–142 ms** invalidates and **2.51–2.76 GB** retire/event
-  flushes in Pool ON, and **62–100 MB** invalidates in Pool OFF).
-- **Pool ON now beats Pool OFF on coherence traffic too:** total cache maintenance in Pool ON is
-  **151–207 ms** (3.01–3.96 GB, `reach`-only) vs. **192–215 ms** (3.81–4.14 GB) in Pool OFF, while
-  still eliminating **4.12–4.46 GB (900–1015 ms)** of `rt copied: writable` CPU compare-and-copy and
-  saving **5.7 pp `gpu-host` CPU** (40.8% vs. 46.5%; `rvg-walk` 6.2% vs. 11.6–12.7%).
+- **Pool OFF (`files/pool-ab = 0`):** `rt copied: writable` totaled **509 commits, 42.6 MB,
+  22.3 ms** of CPU compare-and-copy across active 10 s windows during boot + Home drags (peaking
+  at 342 commits / 14.1 MB and 133 commits / 22.0 MB / 12.9 ms).
+- **Pool ON (`files/pool-ab = 1`):** `gpu-host: pool: AHB dma-bufs (1024 MiB at 0x10000000000)`;
+  across 674 submits, `rt copied: writable` dropped to **0 commits, 0 B, 0.000 ms**,
+  `over-copies` **0 B**, `textures_copied_over` **0** (up to 71 active textures), and the Home
+  Screen rendered cleanly with zero visual artifacts.

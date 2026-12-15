@@ -397,17 +397,19 @@ class Host {
     cb.struct_size = sizeof cb;
     cb.ctx = this;
     cb.raise_interrupt = &Host::raise;
-    cb.pool_add = &Host::on_pool_add;
-    cb.pool_remove = &Host::on_pool_remove;
-    cb.pool_memory_take = &Host::on_pool_memory_take;
-    cb.pool_memory_free = &Host::on_pool_memory_free;
     RvgGraphicsDeviceConfig config = {};
     config.struct_size = sizeof config;
     config.callbacks = &cb;
     config.guest_arch = RVG_GUEST_ARCH_ARM64;
-    config.pool_physical_address = kPoolPhysBase;
-    config.pool_physical_length = kPoolPhysLength;
-    config.pool_host_memory = 2;
+    if (g_pool) {
+      cb.pool_add = &Host::on_pool_add;
+      cb.pool_remove = &Host::on_pool_remove;
+      cb.pool_memory_take = &Host::on_pool_memory_take;
+      cb.pool_memory_free = &Host::on_pool_memory_free;
+      config.pool_physical_address = kPoolPhysBase;
+      config.pool_physical_length = kPoolPhysLength;
+      config.pool_host_memory = 2;
+    }
     // The display's window, the image reader's: the library draws what is presented into it.
     RvgWindowConfig window = {};
     window.struct_size = sizeof window;
@@ -419,8 +421,12 @@ class Host {
     }
     if (ram_size_) config.memory_map = &ram_map;
     RvgStatus status = rvg_graphics_device_create(&config, &device_);
-    if (status != RVG_OK || !device_) {
+    if (g_pool && (status != RVG_OK || !device_)) {
       say("no graphics device with Shared pool (status %u); retrying without pool", status);
+      cb.pool_add = nullptr;
+      cb.pool_remove = nullptr;
+      cb.pool_memory_take = nullptr;
+      cb.pool_memory_free = nullptr;
       config.pool_physical_address = 0;
       config.pool_physical_length = 0;
       config.pool_host_memory = 0;
@@ -430,7 +436,6 @@ class Host {
       say("no graphics device (status %u)", status);
       return false;
     }
-    pool_worker_ = std::thread([this] { pool_loop(); });
     region_ = static_cast<volatile uint8_t*>(rvg_graphics_device_region(device_, &size_));
     // The framebuffer driver's start (ReimsGraphics::start): the device checked, reset, its
     // features taken, the control rings' counts taken as they stand, then the driver ready.
@@ -459,7 +464,7 @@ class Host {
     uint32_t carried = RGFX_FEATURE_SHARED_EVENT_NAMES | RGFX_FEATURE_COMMIT_ORDER;
     if (surfaces_in_place_) carried |= RGFX_FEATURE_SURFACE_ORDER;
     uint32_t carried_hi = 0;
-    if (features_ & RGFX_FEATURE_POOL) {
+    if (g_pool && (features_ & RGFX_FEATURE_POOL)) {
       carried |= RGFX_FEATURE_MANAGED_BUFFER_SLABS;
       carried_hi |= static_cast<uint32_t>(RGFX_FEATURE_POOL >> 32);
       if (features_ & RGFX_FEATURE_POOL_ADDRESSES)
@@ -496,6 +501,8 @@ class Host {
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
     peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
+    if ((taken_ & RGFX_FEATURE_POOL) && pool_length_ != 0)
+      pool_worker_ = std::thread([this] { pool_loop(); });
     service_ = std::thread([this] { service_loop(); });
     if (shared_pipelines_ && (taken_ & RGFX_FEATURE_PIPELINE_ANSWERS))
       seed_shared_pipelines();
@@ -2349,14 +2356,19 @@ class Host {
           give_pool_block(ctx, answer.pool_offset, answer.length);
           return kIOReturnInternalError;
         }
+        bool closed = false;
         {
           std::lock_guard<std::mutex> hold(lock_);
           if (c.closed || !c.has_context) {
-            close(block_fd);
-            give_pool_block(ctx, answer.pool_offset, answer.length);
-            return kIOReturnNotOpen;
+            closed = true;
+          } else {
+            c.pool_blocks[answer.pool_offset] = answer.length;
           }
-          c.pool_blocks[answer.pool_offset] = answer.length;
+        }
+        if (closed) {
+          close(block_fd);
+          give_pool_block(ctx, answer.pool_offset, answer.length);
+          return kIOReturnNotOpen;
         }
         rp.pool_offset = answer.pool_offset;
         rp.pool_map_offset = fd_offset;

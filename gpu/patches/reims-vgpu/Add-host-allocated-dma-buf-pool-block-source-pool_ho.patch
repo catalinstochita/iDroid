@@ -21,22 +21,22 @@ Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
 ---
  crates/reims-vgpu-c/include/reims_vgpu.h      |  35 ++-
  crates/reims-vgpu-c/src/ffi/tests.rs          |   2 +
- crates/reims-vgpu-c/src/graphics.rs           |  85 +++++-
+ crates/reims-vgpu-c/src/graphics.rs           |  85 ++++-
  crates/reims-vgpu-c/src/graphics/tests.rs     |  54 ++++
  crates/reims-vgpu-c/tests/c/harness.c         |   2 +
  crates/reims-vgpu-c/tests/counts_rewrite.rs   |   2 +
  crates/reims-vgpu-vulkan/src/rt_platform.rs   |   2 +-
  .../src/rt_platform/buffer.rs                 |  44 ++-
- .../src/rt_platform/summary.rs                |   7 +-
- crates/reims-vgpu/src/graphics.rs             |  99 +++++--
- crates/reims-vgpu/src/graphics/tests.rs       |  32 ++-
+ .../src/rt_platform/summary.rs                |  18 +-
+ crates/reims-vgpu/src/graphics.rs             |  99 ++++--
+ crates/reims-vgpu/src/graphics/tests.rs       |  32 +-
  crates/reims-vgpu/src/lib.rs                  |   7 +-
  crates/reims-vgpu/src/platform.rs             |  15 +
  crates/reims-vgpu/src/platform/rt.rs          |  30 ++
  crates/reims-vgpu/src/pool.rs                 |  19 ++
- .../src/pool/host_dma_buf_blocks.rs           | 263 ++++++++++++++++++
+ .../src/pool/host_dma_buf_blocks.rs           | 290 ++++++++++++++++++
  .../reims-vgpu/src/pool/host_memory_blocks.rs |   7 +-
- 17 files changed, 654 insertions(+), 51 deletions(-)
+ 17 files changed, 691 insertions(+), 52 deletions(-)
  create mode 100644 crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs
 
 diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
@@ -419,7 +419,7 @@ index b5e573728de98b281a62ac308aa7c5dffee9a991..d684c1713307b731b3a23016ac3ffdef
  /// where one dma-buf does not hold them, as `too_large` says: rt's import of several dma-bufs of
  /// the files behind them, cut at rt's granule and the last padded, bound behind one buffer (rt's
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/summary.rs b/crates/reims-vgpu-vulkan/src/rt_platform/summary.rs
-index c9798a3132c00e66bad72848693a5ccfc1148eb0..0b9d5162edf6f1cf6a32c0ee9f1ad5513770313d 100644
+index c9798a3132c00e66bad72848693a5ccfc1148eb0..a1b29537dbb1149ef666a231775882cd9064ee7d 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/summary.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/summary.rs
 @@ -265,6 +265,10 @@ pub(crate) fn line(
@@ -433,7 +433,32 @@ index c9798a3132c00e66bad72848693a5ccfc1148eb0..0b9d5162edf6f1cf6a32c0ee9f1ad551
      );
      let gauged = gauges_by_name!(
          textures,
-@@ -549,7 +553,8 @@ mod tests {
+@@ -477,6 +481,14 @@ mod tests {
+         now.translation_nanos = 500_000 + 3_125_000;
+         now.untimed_command_buffers = 4;
+         now.stamps_not_available = 1;
++        before.shared_flushed_bytes = 1_000_000;
++        before.shared_flush_nanos = 50_000;
++        before.shared_invalidated_bytes = 200_000;
++        before.shared_invalidate_nanos = 10_000;
++        now.shared_flushed_bytes = 1_000_000 + 262_144;
++        now.shared_flush_nanos = 50_000 + 12_500;
++        now.shared_invalidated_bytes = 200_000 + 65_536;
++        now.shared_invalidate_nanos = 10_000 + 3_200;
+         let mut gauges = rt::Gauges::default();
+         gauges.textures = 12;
+         gauges.textures_copied_over = 2;
+@@ -517,7 +529,8 @@ mod tests {
+              managed_bytes_captured 98304, held_releases 3, held_release_bytes \
+              16842752, held_release_starts 1, held_starts 6, held_start_gap_nanos 250000, \
+              pipeline_creation_nanos 7250000, translation_nanos 3125000, untimed_command_buffers \
+-             4, stamps_not_available 1; gauges textures 12, \
++             4, stamps_not_available 1, shared_flushed_bytes 262144, shared_flush_nanos 12500, \
++             shared_invalidated_bytes 65536, shared_invalidate_nanos 3200; gauges textures 12, \
+              textures_copied_over 2, texture_block_bytes 20971520, texture_own_bytes 33554432, \
+              spilled_bytes 0, resolve_images 1, resolve_image_bytes 65536, \
+              texture_block_held_bytes 50331648, texture_block_sparse_bytes \
+@@ -549,7 +562,8 @@ mod tests {
                   managed_bytes_captured 0, held_releases 0, held_release_bytes 0, \
                   held_release_starts 0, held_starts 0, held_start_gap_nanos 0, \
                   pipeline_creation_nanos 0, translation_nanos 0, untimed_command_buffers 0, \
@@ -821,10 +846,10 @@ index 61b72be9a82c818ab02e70a073b0f8030a211a57..fad7b6b38fbc80751e36ca71acba6158
  
 diff --git a/crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs b/crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..630dcf01cc00f9e4068164c71f50a813b7d60280
+index 0000000000000000000000000000000000000000..c1f3f0a7a74f2fcd4888b557f8384b4ece43678e
 --- /dev/null
 +++ b/crates/reims-vgpu/src/pool/host_dma_buf_blocks.rs
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,290 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +
 +//! [`HostDmaBufBlocks`], the guest's Shared pool's [`BlockSource`] where the host allocates each
@@ -1006,10 +1031,12 @@ index 0000000000000000000000000000000000000000..630dcf01cc00f9e4068164c71f50a813
 +    #[test]
 +    fn host_given_blocks_pass_host_address_to_pool_add_and_free_on_release() {
 +        use std::sync::Mutex as StdMutex;
++        use std::sync::mpsc;
++        use std::time::Duration;
 +
 +        use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
 +
-+        use crate::pool::{Pool, PoolConfig, PoolHost};
++        use crate::pool::{BLOCK_LEN, Pool, PoolConfig, PoolHost};
 +
 +        const BASE: u64 = 52 << 30;
 +        const LEN: u64 = 64 << 20;
@@ -1017,6 +1044,7 @@ index 0000000000000000000000000000000000000000..630dcf01cc00f9e4068164c71f50a813
 +        struct FakeHostDmaBufSource {
 +            next_id: AtomicU64,
 +            next_token: AtomicU64,
++            allocated: Arc<StdMutex<Vec<(u64, usize)>>>,
 +            freed: Arc<StdMutex<Vec<u64>>>,
 +            held: StdMutex<HashMap<BlockId, (u64, Vec<u8>)>>,
 +        }
@@ -1034,6 +1062,10 @@ index 0000000000000000000000000000000000000000..630dcf01cc00f9e4068164c71f50a813
 +                let id = BlockId(self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
 +                let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 100;
 +                let gpu_address = 0x10_0000_0000u64 + id.0 * (64 << 20);
++                self.allocated
++                    .lock()
++                    .unwrap()
++                    .push((token, ptr.as_ptr() as usize));
 +                self.held.lock().unwrap().insert(id, (token, backing));
 +                Ok(BlockInfo {
 +                    id,
@@ -1056,22 +1088,26 @@ index 0000000000000000000000000000000000000000..630dcf01cc00f9e4068164c71f50a813
 +            }
 +        }
 +
-+        let freed = Arc::new(StdMutex::new(Vec::new()));
++        let allocated = Arc::new(StdMutex::new(Vec::<(u64, usize)>::new()));
++        let freed = Arc::new(StdMutex::new(Vec::<u64>::new()));
 +        let added = Arc::new(StdMutex::new(Vec::<(u64, usize, u64)>::new()));
 +        let added_cb = Arc::clone(&added);
++        let (add_tx, add_rx) = mpsc::channel();
 +        let host = PoolHost {
 +            add: Arc::new(move |phys, host_addr, len| {
 +                added_cb.lock().unwrap().push((phys, host_addr as usize, len));
++                let _ = add_tx.send(phys);
 +            }),
 +            remove: Arc::new(|_, _| {}),
 +        };
 +        let source = Arc::new(FakeHostDmaBufSource {
 +            next_id: AtomicU64::new(0),
 +            next_token: AtomicU64::new(0),
++            allocated: Arc::clone(&allocated),
 +            freed: Arc::clone(&freed),
 +            held: StdMutex::new(HashMap::new()),
 +        });
-+        let pool = Pool::new(
++        let mut pool = Pool::new(
 +            PoolConfig {
 +                physical_address: BASE,
 +                physical_length: LEN,
@@ -1082,10 +1118,26 @@ index 0000000000000000000000000000000000000000..630dcf01cc00f9e4068164c71f50a813
 +            source.clone(),
 +        )
 +        .expect("pool created");
-+        // Verify source's block contents pointer is preserved by PoolHost::add when grown.
-+        drop(pool);
-+        // Any block taken by Pool (if any) is freed cleanly on drop.
++
++        // Drive a real pool growth and verify PoolHost::add receives the exact host_address.
++        pool.grow(BLOCK_LEN);
++        let phys = add_rx
++            .recv_timeout(Duration::from_secs(5))
++            .expect("pool_add called");
++        assert_eq!(phys, BASE);
++        pool.added(phys).expect("pool.added acknowledged");
++
++        let allocs = allocated.lock().unwrap().clone();
++        let adds = added.lock().unwrap().clone();
++        assert_eq!(allocs.len(), 1);
++        assert_eq!(adds.len(), 1);
++        assert_eq!(adds[0], (BASE, allocs[0].1, BLOCK_LEN));
++
++        // Remove and close the pool: the block must be released and its token freed once.
++        pool.removed(phys).expect("pool.removed acknowledged");
++        pool.close();
 +        assert!(source.held.lock().unwrap().is_empty());
++        assert_eq!(*freed.lock().unwrap(), vec![allocs[0].0]);
 +    }
 +}
 diff --git a/crates/reims-vgpu/src/pool/host_memory_blocks.rs b/crates/reims-vgpu/src/pool/host_memory_blocks.rs

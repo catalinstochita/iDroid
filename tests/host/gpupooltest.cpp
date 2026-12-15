@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <map>
@@ -146,10 +147,26 @@ void test_reply_fd_and_map_table() {
   check(guest_view != MAP_FAILED, "guest mmap of received fd");
   if (guest_view != MAP_FAILED) {
     table[rx.pool_offset] = {reinterpret_cast<uint64_t>(guest_view), rx.pool_map_size};
+    check(madvise(guest_view, rx.pool_map_size, MADV_DONTFORK) == 0,
+          "MADV_DONTFORK on pool mapping");
     auto* guest_words = static_cast<uint32_t*>(guest_view);
     check(guest_words[0] == 0xCAFEBABEu, "guest sees host write at pool_map_offset");
     guest_words[1] = 0x12345678u;
     check(host_words[1] == 0x12345678u, "host sees guest write through shared fd");
+
+    // Verify a forked child does not inherit the pool mapping.
+    pid_t pid = fork();
+    check(pid >= 0, "fork while pool block mapped");
+    if (pid == 0) {
+      unsigned char vec = 0;
+      errno = 0;
+      int rc = mincore(guest_view, 4096, &vec);
+      _exit(rc == -1 && errno == ENOMEM ? 0 : 1);
+    } else if (pid > 0) {
+      int status = 0;
+      check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "child does not inherit MADV_DONTFORK pool mapping");
+    }
 
     // Simulate PoolGive: look up by pool_offset, unmap, erase.
     auto it = table.find(kPoolOffset);
