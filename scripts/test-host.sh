@@ -61,6 +61,7 @@ HOST_TESTS="
   gpuperftest
   cputopotest
   iosurfacetest
+  gpupooltest
   plainformtest
   panelreadtest
   regiontest
@@ -177,6 +178,7 @@ if [ -x "$CXX" ]; then
   link_test gpuperftest    tests/host/gpuperftest.cpp
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
+  link_test gpupooltest    tests/host/gpupooltest.cpp
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
   link_test regiontest     tests/host/regiontest.cpp

@@ -17,6 +17,8 @@ namespace idroid::gpulink {
 inline constexpr uint32_t kMagic = 0x4b4c4749;  // "IGLK"
 inline constexpr uint32_t kScalars = 16;
 inline constexpr uint32_t kStructMax = 64 * 1024;
+// Bit in kHello Record::reserved saying the host offers Shared pool blocks (Reply::pool_map_*).
+inline constexpr uint32_t kHelloPoolBlocks = 1u << 0;
 
 enum Op : uint32_t {
   // The device, before any client: the reply's bytes are a device record (kernel/gpu.cpp).
@@ -132,7 +134,19 @@ struct Reply {
   // a size of 0 is none.
   uint64_t map_offset;
   uint64_t map_size;
+  // A block of the Shared pool the client now holds, to map anywhere from the reply's
+  // SCM_RIGHTS fd at `pool_map_offset` for `pool_map_size` bytes, keyed by `pool_offset`;
+  // a size of 0 is none.
+  uint64_t pool_offset;
+  uint64_t pool_map_offset;
+  uint64_t pool_map_size;
   uint64_t out[kScalars];
 };
+
+// True where `rp` carries a well-formed Shared pool block mapping alongside `fd`.
+inline bool has_pool_block(const Reply& rp, int fd) {
+  return rp.pool_map_size != 0 && fd >= 0 &&
+         rp.pool_map_offset <= UINT64_MAX - rp.pool_map_size;
+}
 
 }  // namespace idroid::gpulink
