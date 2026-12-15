@@ -28,8 +28,9 @@
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
 // smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
 // core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
-// `gpu-service`, `display-link`), then frame-critical vGPU control/queue/lane/surface threads
-// (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`, `rvg-surfaces-*`),
+// `gpu-service`, `display-link`), then frame-critical vGPU control/queue/lane/helper/surface
+// threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`,
+// `rvg-helper`, `rvg-surfaces-*`),
 // then the host's own threads, then the library's background workers (its shader compile pool and
 // age timers): under a cap of five neither early-TID vGPU threads nor workers displace core frame
 // threads.
@@ -87,7 +88,8 @@ class FrameHint {
       return ThreadKind::kFrame;
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
         strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker("rvg-queue", 9) ||
-        matches_worker("rvg-lane", 8) || strncmp(comm, "rvg-surfaces-", 13) == 0)
+        matches_worker("rvg-lane", 8) || matches_worker("rvg-helper", 10) ||
+        strncmp(comm, "rvg-surfaces-", 13) == 0)
       return ThreadKind::kVgpu;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;

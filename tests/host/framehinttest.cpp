@@ -2,6 +2,8 @@
 
 // Host test of the frame hint's timing, thread selection and fallback on service refusal.
 //   scripts/test-host.sh
+#include <pthread.h>
+
 #include <cstdarg>
 #include <cstdio>
 #include <string>
@@ -337,6 +339,27 @@ void test_workload_increase_on_idle_resume() {
         "without API 36 workload increase, idle resume still keeps boosted duration fallback");
 }
 
+// Exercise the real /proc name reader. An ordinary host thread precedes the
+// decoder helper in the list, but only one slot is left after the reporting thread.
+void test_decoder_name() {
+  Fake fake;
+  g = &fake;
+  const auto decoder = static_cast<int32_t>(syscall(SYS_gettid));
+  fake.self = 10000001;
+  fake.threads = {fake.self, 10000002, decoder};
+  fake.refuse_above = 2;
+  auto seams = test_seams();
+  seams.thread_kind = nullptr;
+  FrameHint hint(seam_say, seams, &fake);
+  char saved[16] = {};
+  pthread_getname_np(pthread_self(), saved, sizeof saved);
+  pthread_setname_np(pthread_self(), "rvg-helper");
+  second(hint);
+  pthread_setname_np(pthread_self(), saved);
+  check(fake.made.size() == 2 && fake.made.back() == std::vector<int32_t>({fake.self, decoder}),
+        "a command buffer decoder helper precedes ordinary host threads");
+}
+
 }  // namespace
 
 int main() {
@@ -351,6 +374,7 @@ int main() {
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
   test_vgpu_threads_above_host_and_workers();
+  test_decoder_name();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
