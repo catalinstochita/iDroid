@@ -3911,17 +3911,27 @@ class Host {
         }
       }
     }
-    for (int i = 1; i < nf; ++i) {
-      if (fds[i] >= 0) close(fds[i]);
+    // Scan all received fds for the backing dma-buf: some grallocs (e.g. MediaTek
+    // gralloc_extra) put an unmappable metadata fd at index 0 and the dma-buf later.
+    int data_fd = -1;
+    void* host_addr = MAP_FAILED;
+    for (int i = 0; i < nf; ++i) {
+      if (fds[i] < 0) continue;
+      if (data_fd < 0) {
+        const off_t sz = lseek(fds[i], 0, SEEK_END);
+        if (sz >= 0 && static_cast<uint64_t>(sz) >= length) {
+          lseek(fds[i], 0, SEEK_SET);
+          void* mapped = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fds[i], 0);
+          if (mapped != MAP_FAILED) {
+            data_fd = fds[i];
+            host_addr = mapped;
+            continue;
+          }
+        }
+      }
+      close(fds[i]);
     }
-    if (nf == 0 || fds[0] < 0) {
-      AHardwareBuffer_release(ahb);
-      return false;
-    }
-    int data_fd = fds[0];
-    void* host_addr = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, data_fd, 0);
-    if (host_addr == MAP_FAILED) {
-      close(data_fd);
+    if (data_fd < 0) {
       AHardwareBuffer_release(ahb);
       return false;
     }

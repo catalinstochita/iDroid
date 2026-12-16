@@ -233,7 +233,22 @@ static int test_ahb(void) {
   printf("  handle message %zd bytes, %d fds:", n, nf);
   for (int i = 0; i < nf; i++) { char p[64], l[256] = {0}; snprintf(p, 64, "/proc/self/fd/%d", fds[i]); readlink(p, l, 255); printf(" %s", l); }
   printf("\n");
-  if (!nf) return 1;
+  int data_fd = -1, data_idx = -1;
+  for (int i = 0; i < nf; i++) {
+    off_t sz = lseek(fds[i], 0, SEEK_END);
+    if (sz >= 0 && (size_t)sz >= LEN) {
+      lseek(fds[i], 0, SEEK_SET);
+      void* p = mmap(0, LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fds[i], 0);
+      if (p != MAP_FAILED) {
+        munmap(p, LEN);
+        data_fd = fds[i];
+        data_idx = i;
+        break;
+      }
+    }
+  }
+  if (data_fd < 0) { printf("  no mappable fd of size >= %u\n", LEN); return 1; }
+  printf("  picked fd[%d] (fd %d)\n", data_idx, data_fd);
   // Import into Vulkan
   VkAndroidHardwareBufferPropertiesANDROID pr = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
   CK(ahbProps(dev, ahb, &pr)); types("ahb", pr.memoryTypeBits);
@@ -246,24 +261,24 @@ static int test_ahb(void) {
   VkDeviceMemory m; CK(vkAllocateMemory(dev, &ai, 0, &m)); CK(vkBindBufferMemory(dev, b, m, 0));
   void* host = 0;
   if (mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) vkMapMemory(dev, m, 0, LEN, 0, &host);
-  int rc = getenv("CONCURRENT") ? 0 : roundtrip("ahb", m, b, host, fds[0]);
+  int rc = getenv("CONCURRENT") ? 0 : roundtrip("ahb", m, b, host, data_fd);
   // also the dma-buf import of the same fd
   VkMemoryFdPropertiesKHR fp = {VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
-  VkResult r = getFdProps(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fds[0], &fp);
-  printf("  dma-buf props of its fd: %d", r); if (!r) types("dmabuf-import", fp.memoryTypeBits); else printf("\n");
+  VkResult r = getFdProps(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, data_fd, &fp);
+  printf("  dma-buf props of its fd[%d]: %d", data_idx, r); if (!r) types("dmabuf-import", fp.memoryTypeBits); else printf("\n");
   if (!r) {
-    printf("== dma-buf fd import of the AHB's fd[0]\n");
+    printf("== dma-buf fd import of the AHB's fd[%d]\n", data_idx);
     VkBuffer b2 = mkbuf(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
     VkMemoryRequirements rq; vkGetBufferMemoryRequirements(dev, b2, &rq);
-    VkImportMemoryFdInfoKHR fi = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, 0, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup(fds[0])};
+    VkImportMemoryFdInfoKHR fi = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, 0, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup(data_fd)};
     VkMemoryAllocateInfo a2 = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fi, LEN, (uint32_t)__builtin_ctz(fp.memoryTypeBits & rq.memoryTypeBits)};
     VkDeviceMemory m2; double t0 = now(); CK(vkAllocateMemory(dev, &a2, 0, &m2)); printf("  import %.0f us\n", (now() - t0) * 1e6);
     CK(vkBindBufferMemory(dev, b2, m2, 0));
     void* h2 = 0; CK(vkMapMemory(dev, m2, 0, LEN, 0, &h2));
     t0 = now(); volatile uint32_t s = 0; for (size_t i = 0; i < LEN / 4; i++) s += ((uint32_t*)h2)[i];
     printf("  vkMapMemory view read %.2f GB/s\n", LEN / (now() - t0) / 1e9);
-    if (getenv("CONCURRENT")) { g_mem = m2; rc |= concurrent(h2, fds[0]); }
-    else rc |= roundtrip("dma-buf import", m2, b2, h2, fds[0]);
+    if (getenv("CONCURRENT")) { g_mem = m2; rc |= concurrent(h2, data_fd); }
+    else rc |= roundtrip("dma-buf import", m2, b2, h2, data_fd);
   }
   return rc;
 }
