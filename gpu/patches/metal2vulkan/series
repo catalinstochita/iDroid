@@ -73,6 +73,8 @@ BGR10_XR-blends-needing-dual-source-fall-back-to-sha.patch
 Runtime-sleep-on-the-submission-s-SYNC_FD-while-even.patch
 Runtime-narrow-shared_range-of-buffer-backed-texture.patch
 Runtime-lay-textures-over-host-memory-in-place-via-D.patch
+PencilKit-split-instanced-and-TRIANGLE_STRIP-framebu.patch
+Adreno-drain-queue-after-compute-buffer-writes-so-BD.patch
 Fall-back-to-shader-blend-for-32-bit-float-targets-w.patch
 Runtime-allow-swizzled-render-target-textures.patch
 Raster-order-groups-unordered-where-a-small-floor-ho.patch

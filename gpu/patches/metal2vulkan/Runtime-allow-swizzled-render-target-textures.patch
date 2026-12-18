@@ -207,10 +207,10 @@ index 35bf66e914fe5fde00a22e2b600d3854b6d4c436..db3da5885cd27fc53488d82bd621ae92
      let storage = vec![
          vk::DescriptorImageInfo::default()
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..c731b83149e8a53100a4c69294d81dc1730b979a 100644
+index 421339854d6e4fb663dd18d62929596f43d666db..4f21292d9e82e5474649328cc5470a2889760378 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -779,6 +779,8 @@ pub struct DeviceOptions {
+@@ -782,6 +782,8 @@ pub struct DeviceOptions {
      /// device is the same.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      pub(crate) queue_families: Option<fn(&mut [vk::QueueFamilyProperties])>,
@@ -219,7 +219,7 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..c731b83149e8a53100a4c69294d81dc1
  }
  
  /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
-@@ -828,7 +830,12 @@ impl Device {
+@@ -831,7 +833,12 @@ impl Device {
          let capabilities = physical.check().map_err(Error::BelowFloor)?;
          // The view of a device that lists none of `options.without` (`DeviceOptions::without`).
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -233,7 +233,7 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..c731b83149e8a53100a4c69294d81dc1
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          let capabilities = match options.memory {
              Some(view) => {
-@@ -1065,6 +1072,7 @@ impl Device {
+@@ -1068,6 +1075,7 @@ impl Device {
              (true, true) => 2 * KERNEL_BUFFER_BINDINGS,
          };
          let planes = profile.second_planes();
@@ -241,7 +241,7 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..c731b83149e8a53100a4c69294d81dc1
          // A device without the attachment feedback loop reads a colour attachment at the
          // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
          let inputs = !capabilities.feedback_loop;
-@@ -2204,9 +2212,8 @@ unsafe fn objects(
+@@ -2209,9 +2217,8 @@ unsafe fn objects(
          // SAFETY: the device is live, with the floor's features.
          let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
              .then_some((&capabilities.memory, capabilities.queue_family));
@@ -379,10 +379,10 @@ index 6e187673a50c73c319645e84a8ad28519cfe7fd5..4825d7ed19a8daad7af74113893d0444
              view,
              image,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e5a3b1785086c4b5e555802b652a57532177446b..2303dec97195179566873aefbb23ae1f87a7c9db 100644
+index 168980426aa0ace139cb6c563494b92b9d55b7b4..772784ded968f96c3648276a9d95ca28a649b1a0 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -5912,6 +5912,9 @@ impl RenderCommandEncoder {
+@@ -5944,6 +5944,9 @@ impl RenderCommandEncoder {
                      return fetched();
                  }
              }
@@ -392,7 +392,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..2303dec97195179566873aefbb23ae1f
              if !texture.looped() {
                  found.shadow_reads.push(ShadowRead {
                      texture: TextureObject::object(texture).clone(),
-@@ -7178,7 +7181,10 @@ impl RenderCommandEncoder {
+@@ -7214,7 +7217,10 @@ impl RenderCommandEncoder {
                  }
                  FieldValue::FetchedColor(color) => (self.pass.colors.get(color as usize))
                      .and_then(Option::as_ref)
@@ -404,7 +404,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..2303dec97195179566873aefbb23ae1f
                  _ => false,
              }
          })
-@@ -7451,7 +7457,7 @@ fn fill_push(
+@@ -7487,7 +7493,7 @@ fn fill_push(
                      true => IN_PLACE,
                      false => (pass.colors.get(color as usize))
                          .and_then(Option::as_ref)

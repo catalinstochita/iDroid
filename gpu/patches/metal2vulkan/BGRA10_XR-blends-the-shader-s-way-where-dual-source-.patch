@@ -23,10 +23,10 @@ Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
  7 files changed, 204 insertions(+), 48 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 436568fb8ab57395d0a7b1b2b4a8639b46708b01..68b8fb731d96f7e256f2636e140406004322e0b1 100644
+index a2d2159ff07abc45392a063a523c18329d4ac700..90e232bb5cb3dbf838a393c8434f269170b87088 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -2465,8 +2465,9 @@ fn is_in_place_only_refusal(error: &Error) -> bool {
+@@ -2506,8 +2506,9 @@ fn is_in_place_only_refusal(error: &Error) -> bool {
              ))
  }
  
@@ -38,7 +38,7 @@ index 436568fb8ab57395d0a7b1b2b4a8639b46708b01..68b8fb731d96f7e256f2636e14040600
  // Keep the ordered variant alone, just as for an input-only lowering.
  fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
      use metal2vulkan::device::VkFeature;
-@@ -2474,13 +2475,18 @@ fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
+@@ -2515,13 +2516,18 @@ fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
      let metal2vulkan::error::Error::Unsupported(u) = error else {
          return false;
      };
@@ -59,7 +59,7 @@ index 436568fb8ab57395d0a7b1b2b4a8639b46708b01..68b8fb731d96f7e256f2636e14040600
      use metal2vulkan::device::VkFeature;
      use metal2vulkan::error::{Capability, Feature, Unsupported};
      use metal2vulkan::metal::PixelFormat;
-@@ -2489,8 +2495,10 @@ fn bare_dual_source_is_specific_to_bgr10() {
+@@ -2530,8 +2536,10 @@ fn bare_dual_source_is_specific_to_bgr10() {
          Capability::Feature(VkFeature::DualSrcBlend),
      );
      assert!(!bare_needs_dual_source(&refusal.clone().into()));

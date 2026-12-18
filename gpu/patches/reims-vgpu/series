@@ -44,6 +44,7 @@ copied-skip-rescanning-read-only-chunks-across-split.patch
 bundle-accept-the-camera-s-viewport-transform-select.patch
 bundle-forward-setAlphaTestReferenceValue-on-render-.patch
 bundle-accept-setPrimitiveRestartEnabled-on-render-e.patch
+bundle-write-back-process-private-copy-fallback-IOSu.patch
 bundle-preserve-cross-queue-waits-across-failed-post.patch
 bundle-lower-iOS-GL-functions-before-creating-a-rend.patch
 bundle-expand-direct-OpenGL-ES-triangle-fans-into-in.patch
