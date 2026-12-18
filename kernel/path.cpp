@@ -84,7 +84,7 @@ bool has_prefix(const char* s, size_t len, const char* p, size_t plen) {
 bool is_cacheable_system_prefix(const char* guest, size_t len) {
   if (len < 4 || len >= 256 || guest[0] != '/') return false;
   if (has_prefix(guest, len, "/System", 7)) {
-    if (has_prefix(guest, len, "/System/Volumes/Data", 20)) return false;
+    // is_macos_sealed_guest_path already excludes the writable mounts.
     if (has_prefix(guest, len, "/System/Library/Caches", 22)) return false;
     return true;
   }

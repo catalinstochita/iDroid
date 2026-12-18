@@ -7,10 +7,18 @@ Subject: [PATCH] Refresh shader, API and runtime records for small-floor
 Upstream-Status: Pending
 Signed-off-by: weishu <twsxtd@gmail.com>
 ---
- crates/metal2vulkan/tests/api_signatures.tsv |  4 +++
- crates/metal2vulkan/tests/golden_hashes.tsv  | 32 ++++++++++----------
- 2 files changed, 20 insertions(+), 16 deletions(-)
+ .../runtime-sources.sha256                    |  2 +-
+ crates/metal2vulkan/tests/api_signatures.tsv  |  4 +++
+ crates/metal2vulkan/tests/golden_hashes.tsv   | 32 +++++++++----------
+ 3 files changed, 21 insertions(+), 17 deletions(-)
 
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index 5a67e389ee855215cd739f429a4544d98ef700a2..ea4ebf28e3b446c334c72af898c28f001cc6eb45 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-85ede749deac769943673394b4596384c59916c1fcae8ff3bc58378f50cca1c5
++bfc61115cfcad946528b7c0f9a31fd053a621f599a9ce34eb827ae786feb0b4b
 diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
 index 8951acb7a2db638c217ff8c2ccb9c0185548e82e..f83bdab8acdb2b29ddd48da747a7a86c06d53ad9 100644
 --- a/crates/metal2vulkan/tests/api_signatures.tsv

@@ -114,6 +114,12 @@ int reclaim_resize(uint32_t new_len, uint64_t* bytes_reclaimed_out,
 int reclaim_query(uint64_t* addr_out, uint64_t* size_out);
 int reclaim_update_accounting(uint64_t* bytes_reclaimed_out, uint64_t* timestamp_out);
 void reset_reclaim_lock_after_fork();
+// Around the host's fork (proc.cpp fork_guest), after every other lock: make_shareable's
+// lock is held across it, so no child is forked with a range half moved into its memory
+// file (read-only, its writes held for good) and that lock taken by a thread it does not
+// have. Nothing that fork_guest holds is taken under it.
+void share_before_fork();
+void share_after_fork();
 
 // Writes n bytes over executable guest code and leaves the pages readable and executable.
 // In place where the host lets a mapping be writable and executable at once; else the

@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #include "../../kernel/commpage.h"
 #include "../../kernel/ipc.h"
@@ -2964,6 +2965,78 @@ int main(int argc, char** argv) {
     check(ok, "full kobject reply survives handler return");
     ipc::port_deallocate(a.remote);
     ipc::port_destruct(a.local, 0, 0);
+  }
+
+  // A full name space or a full port table is an error for the caller, not the end of the process.
+  {
+    const int me = ipc::current_task();
+    // The receive right of a port that leaves this task in a message queued on `port`: receiving
+    // it needs a new name here.
+    uint32_t carried = ipc::port_allocate(1);
+    check(carried && send_right(port, carried, 16 /*MOVE_RECEIVE*/), "full tables: a message carrying a receive right is queued");
+    std::vector<uint32_t> dead, sets;
+    int kr = 0;
+    for (;;) {
+      uint32_t n = ipc::port_allocate(4 /*DEAD_NAME*/, &kr);
+      if (!n) break;
+      dead.push_back(n);
+    }
+    check(kr == 3 /*KERN_NO_SPACE*/ && dead.size() > 60000, "names used up: KERN_NO_SPACE");
+    uint32_t again = ipc::port_allocate(1, &kr);
+    check(again == 0 && kr == 3, "names used up: a new port is KERN_NO_SPACE too");
+    uint8_t rcv[512 + 68] = {};
+    trap::Ctx ctx{};
+    ipc::MsgArgs b{};
+    b.options = 2 | 0x100;
+    b.buf = reinterpret_cast<uint64_t>(rcv);
+    b.rcv_size = sizeof rcv;
+    b.rcv_name = port;
+    uint32_t got = 0;
+    uint64_t rr = ipc::mach_msg(ctx, b);
+    memcpy(&got, rcv + 28, 4);
+    check(rr == 0 && got == 0xFFFFFFFFu, "names used up: a received right arrives as a dead name, no abort");
+    for (uint32_t n : dead) ipc::port_mod_refs(n, 4, -1);
+    dead.clear();
+
+    // Ports are fewer than names: fill this task's names with sets, then a child's, until the
+    // table itself is full.
+    const int32_t cpid = 614;
+    int child = ipc::task_create_for_spawn(cpid, me);
+    uint32_t ctp = child >= 0 ? ipc::task_port_name(child, cpid) : 0;
+    check(child >= 0 && ctp, "full tables: a child task to hold more ports");
+    std::vector<uint32_t> csets;
+    for (;;) {
+      uint32_t n = ipc::port_allocate(3 /*PORT_SET*/, &kr);
+      if (!n) break;
+      sets.push_back(n);
+    }
+    if (kr == 3) {
+      for (;;) {
+        uint32_t n = 0;
+        kr = ipc::port_allocate_task(ctp, 3, &n);
+        if (kr != 0) break;
+        csets.push_back(n);
+      }
+    }
+    check(kr == 6 /*KERN_RESOURCE_SHORTAGE*/ && sets.size() > 1000, "ports used up: a port set is KERN_RESOURCE_SHORTAGE");
+    uint32_t n1 = 0;
+    check(ipc::port_allocate_task(ctp, 1, &n1) == 6 && n1 == 0, "ports used up: a receive right in the child too");
+    int mine = 0;
+    ipc::port_allocate(1, &mine);
+    check(mine == 6 || mine == 3, "ports used up: and in this task");
+    for (int i = 0; i < 100 && mine == 6; ++i) ipc::port_allocate(1, &mine);
+    check(mine == 6 || mine == 3, "ports used up: asked again and again, the same answer");
+    check(ipc::mk_timer_create() == 0, "ports used up: a timer is MACH_PORT_NULL");
+    if (!csets.empty()) {
+      for (int i = 0; i < 10 && !csets.empty(); ++i) {
+        ipc::port_destroy(child, csets.back(), cpid);
+        csets.pop_back();
+      }
+      uint32_t back = 0;
+      check(ipc::port_allocate_task(ctp, 3, &back) == 0 && back != 0, "ports freed: a port again");
+    }
+    for (uint32_t n : sets) ipc::port_destroy(me, n);
+    ipc::task_destroy(child, cpid);
   }
 
   if (failures) {

@@ -179,6 +179,47 @@ int main() {
             darwin::get_guest_crtime(datafile, -1, true, &sec, &nsec) && sec == 1600000001 && nsec == 6,
         "creation time round trip under /System/Volumes/Data on macOS");
   check(darwin::set_guest_crtime(sealed, -1, 1, 0) == darwin::EROFS_, "creation time refused on the sealed System volume");
+  char hardware[512];
+  snprintf(hardware, sizeof hardware, "%s/System/Volumes/Hardware", dir);
+  mkdir(hardware, 0755);
+  check(!darwin::is_macos_sealed_guest_path("/System/Volumes/Hardware/config") &&
+            darwin::is_macos_sealed_guest_path("/System/Volumes/HardwareOther") &&
+            darwin::is_macos_sealed_guest_path("/System/Volumes"),
+        "the Hardware volume, but not its parent or a similar name, is writable");
+  int hfd = open(hardware, O_RDONLY | O_DIRECTORY);
+  check(hfd >= 0 && !darwin::is_macos_sealed_fd(hfd) &&
+            darwin::set_guest_flags(hardware, -1, 0x20, false) == 0 &&
+            darwin::get_guest_flags(hardware, -1, false) == 0x20,
+        "Hardware flags survive a round trip and agree with descriptor policy");
+  if (hfd >= 0) close(hfd);
+  rmdir(hardware);
+  check(darwin::set_guest_flags(datafile, -1, 0x20, false) == 0 &&
+            darwin::get_guest_flags(datafile, -1, false) == 0x20,
+        "writable Mac Data files keep guest flags");
+  uint32_t first = 0, again = 0;
+  int doc = open(datafile, O_RDWR);
+  const uint32_t tracked = darwin::UF_TRACKED_;
+  check(doc >= 0 && !darwin::set_guest_flags(nullptr, doc, tracked) &&
+            darwin::get_guest_flags(datafile, -1, false, &first) == tracked && first,
+        "enabling Mac document tracking allocates a nonzero ID");
+  check(!darwin::set_guest_flags(datafile, -1, tracked | 0x20) &&
+            darwin::get_guest_flags(nullptr, doc, true, &again) == (tracked | 0x20) && first == again,
+        "changing unrelated flags keeps the ID across paths and descriptors");
+  int pinned = open(datafile, O_PATH);
+  check(pinned >= 0 && darwin::get_guest_flags(nullptr, pinned, false, &again) == (tracked | 0x20) && first == again,
+        "O_PATH reports the same document ID");
+  if (pinned >= 0) close(pinned);
+  check(!darwin::set_guest_flags(datafile, -1, 0) &&
+            !darwin::get_guest_flags(nullptr, doc, true, &again) && !again &&
+            !darwin::set_guest_flags(datafile, -1, tracked) &&
+            darwin::get_guest_flags(nullptr, doc, true, &again) == tracked && again && first != again,
+        "turning tracking off and back on cannot revive earlier revisions");
+  if (doc >= 0) close(doc);
+  check(darwin::set_owner(app, -1, 501, 20, false) == 0, "record the owner of an installed Mac application");
+  struct stat app_st{};
+  bool have_app = lstat(app, &app_st) == 0;
+  if (have_app) darwin::apply_guest_mode(app_st, app, -1, false);
+  check(have_app && app_st.st_uid == 501 && app_st.st_gid == 20, "installed Mac application retains its recorded owner");
   int afd = open(app, O_RDONLY);
   check(afd >= 0 && darwin::get_guest_crtime(nullptr, afd, true, &sec, &nsec) && sec == 1600000000,
         "creation time by descriptor alone under /Applications on macOS");

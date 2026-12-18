@@ -60,6 +60,7 @@ A-site-calls-the-extended-range-decode-in-a-branch.patch
 Runtime-defer-secondary-render-passes-until-first-dr.patch
 Runtime-reuse-clean-shadow-subresources-across-passe.patch
 Runtime-only-export-SYNC_FD-when-timeline-WAIT_ANY-b.patch
+air-recognize-half3-mad-from-OpenGL-ES-video-shaders.patch
 Avoid-transient-allocations-for-in-place-colour-read.patch
 Runtime-reuse-stack-arrays-for-input-attachment-desc.patch
 A-pass-s-vertex-work-runs-beside-the-fragments-of-th.patch
@@ -69,9 +70,11 @@ Runtime-disable-AFBC-on-2D-color-OPTIMAL-images-for-.patch
 Runtime-keep-declared-Shared-heap-coherence-on-Mali-.patch
 Runtime-reject-GPU-calibration-that-predates-command.patch
 BGR10_XR-blends-needing-dual-source-fall-back-to-sha.patch
+Runtime-sleep-on-the-submission-s-SYNC_FD-while-even.patch
 Runtime-narrow-shared_range-of-buffer-backed-texture.patch
 Runtime-lay-textures-over-host-memory-in-place-via-D.patch
 Fall-back-to-shader-blend-for-32-bit-float-targets-w.patch
+Runtime-allow-swizzled-render-target-textures.patch
 Raster-order-groups-unordered-where-a-small-floor-ho.patch
 Keep-the-ordered-input-variant-where-the-bare-one-ne.patch
 BGRA10_XR-blends-the-shader-s-way-where-dual-source-.patch

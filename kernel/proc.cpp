@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sched.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
@@ -54,6 +55,12 @@ extern char g_exe_path[1024];
 }
 
 namespace idroid::proc {
+// A knote lives in its owner's private address space. Keep its last status
+// in shared memory so collection in another process can precede delivery.
+struct ExitWatch {
+  ExitWatch* next;
+  int32_t owner, target, status;
+};
 const char* g_guest_env[16];
 bool g_guest_env_all[16];
 int g_nguest_env = 0;
@@ -63,6 +70,8 @@ const char* g_panel_env = nullptr;
 namespace {
 
 namespace d = idroid::darwin;
+enum : uint32_t { kIdle, kStarting, kStarted };
+std::atomic<uint32_t> g_reaper{kIdle};
 
 pid_t fork_guest() {
   battery::before_fork();
@@ -83,8 +92,10 @@ pid_t fork_guest() {
   kevent::before_fork();
   sandbox::before_fork();
   probes_before_fork();
+  vm::share_before_fork();  // last: nothing fork_guest holds is taken under its lock
   pid_t child = ::fork();
   const int saved_errno = errno;
+  vm::share_after_fork();
   probes_after_fork();
   sandbox::after_fork(child == 0);
   kevent::after_fork(child == 0);
@@ -95,6 +106,7 @@ pid_t fork_guest() {
     shm::reset_after_fork();
     trap::reset_fd_slots_after_fork();
     path::fork_child();
+    g_reaper.store(kIdle, std::memory_order_relaxed);
   }
   gpu::after_fork(child == 0);
   iosurface::after_fork(child == 0);
@@ -120,8 +132,17 @@ struct Proc {
   DyldInfo dyld;
   bool used;
   bool exited;
+  bool cleanup_pending;  // collected, invisible to lookup, slot reserved until task_destroy returns
+  bool suspended_spawn;  // distinguish image startup from setpgid-only publication
+  bool auto_collect;              // adopted orphan or abandoned spawn, never a guest wait target
+  bool readers_stopped;          // local kevent users can no longer read shared watches
+  bool defer_release;            // teardown began before host death was confirmed
+  bool exit_ready;               // on_exit can hand off to a surviving process
+  bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
   int32_t pid;
   int32_t ppid;
+  int parent_slot;  // verify ppid under the process lock in case the slot was reused
+  std::atomic<uint32_t> child_events;  // only this parent's observer and waiters
   int32_t pgid;
   int32_t sid;
   int32_t host_pid;
@@ -130,6 +151,9 @@ struct Proc {
   int32_t status;
   int32_t suspend_count;          // > 0: held before entering guest code
   std::atomic<uint32_t> suspend_seq;
+  std::atomic<uint32_t> spawn_state;  // 0: loading, 1: dyld published, 2: failed/exited
+  int32_t spawn_err;                  // Darwin errno when spawn_state == 2
+  bool spawn_pending;                 // START_SUSPENDED parent exclusively owns slot/reap until commit
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
   char path[path::kMax];
@@ -163,8 +187,20 @@ struct Proc {
 constexpr int kMaxTweakDaemons = 64;
 // A daemon that crashed this often with tweaks starts without them until the next boot.
 constexpr uint32_t kTweakDaemonCrashes = 3;
+constexpr int kStrays = 16;
+
+struct Helper {
+  Helper* next;
+  int owner_slot;
+  int32_t owner;
+  pid_t host;
+};
 
 struct Table {
+  Helper* helpers;
+  bool subreaper;
+  ExitWatch* watches;
+  shm::Lock cleanup_lock;
   Transfers transfers;
   shm::Lock lock;
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
@@ -183,6 +219,10 @@ struct Table {
     std::atomic<uint32_t> crashes;
   } tweak_daemons[kMaxTweakDaemons];
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
+  // Host children of pid 1 with no slot: real children whose reservation pid 1 retired
+  // after their parent died before publishing them. pid 1 collects each by exact pid and
+  // frees the record only once collected.
+  int32_t strays[kStrays];
 };
 
 static_assert(std::atomic<MemoryPressure>::is_always_lock_free);
@@ -209,6 +249,14 @@ bool may_fork() {
 // guest does not use (as fileports keep theirs). A fork's child inherits it with the image.
 int g_image_fd = -1;
 
+// Called under the process lock. If the parent is gone, wake the subreaper
+// so it can adopt the child even before the next periodic scan.
+void wake_parent(const Proc& child) {
+  Proc& parent = g->procs[child.parent_slot];
+  Proc& owner = parent.used && parent.pid == child.ppid && !parent.exited ? parent : g->procs[0];
+  shm::wake_all(&owner.child_events);
+}
+
 // Under the process lock, claim the task once. The IPC slot and the process
 // table entry have independent lifetimes. Destroy the task after unlocking.
 int take_task(Proc& p) {
@@ -217,19 +265,104 @@ int take_task(Proc& p) {
   return p.task;
 }
 
-// A failed fork (host == 0), or a child reaped after a failed spawn. A watcher
-// or a concurrent wait4 may already have retired the task or the process.
-void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
-  int task;
+// Leave a durable record until both IPC and watch retirement complete.
+// The initial process handles teardown while alive. Standalone programs
+// can leave descendants behind when the initial process itself exits.
+void retire(Proc& p) {
+  p.cleanup_pending = true;
+  p.used = false;
+}
+
+// Under the process lock. A detached process can drop its task before
+// its kevent thread stops. Retain its watches and reserve the slot until
+// both teardown and the last local reader have finished, in either order.
+void release_slot(Proc& p) {
+  if (!p.cleanup_pending || !p.task_gone || p.defer_release) return;
+  p.used = false;
+  for (auto** link = &g->watches; *link;) {
+    ExitWatch* w = *link;
+    if (w->owner == p.pid) {
+      *link = w->next;
+      shm::free(w);
+      continue;
+    }
+    if (w->target == p.pid) w->status = p.status;
+    link = &w->next;
+  }
+  p.cleanup_pending = false;
+}
+
+void finish_cleanup(int slot, int task, int32_t pid) {
+  if (g_self != 0) {
+    shm::Hold h(g->lock);
+    Proc& initial = g->procs[0];
+    if (!initial.exited && self().parent_slot == 0 && ::getppid() != initial.host_pid)
+      initial.exited = true;  // reparented after an unreported host death
+    if (!initial.exited) {
+      shm::wake_all(&initial.child_events);
+      return;
+    }
+  }
+  // Serialize the handoff with in-flight cleanup and with other survivors.
+  // Never acquire this lock with the process table locked.
+  shm::Hold cleanup(g->cleanup_lock);
+  {
+    shm::Hold h(g->lock);
+    const Proc& p = g->procs[slot];
+    if (p.pid != pid || (p.task_gone && !p.cleanup_pending)) return;
+  }
+  ipc::task_destroy(task, pid);
+  shm::Hold h(g->lock);
+  Proc& p = g->procs[slot];
+  if (p.pid != pid) return;
+  p.task_gone = true;
+  release_slot(p);
+}
+
+// Release a reservation when fork failed before there was a host child.
+void discard_child(int pslot, int slot, int32_t pid) {
   {
     shm::Hold h(g->lock);
     Proc& p = g->procs[pslot];
-    if (!p.used || p.pid != pid || p.host_pid != host || p.task != slot) return;
+    if (!p.used || p.pid != pid || p.host_pid != 0 || p.task != slot) return;
     p.exited = true;
-    p.used = false;
-    task = take_task(p);
+    retire(p);
   }
-  if (task >= 0) ipc::task_destroy(task, pid);
+  finish_cleanup(pslot, slot, pid);
+  shm::wake_all(&self().child_events);
+  shm::wake_all(&g->events);
+}
+
+// A new host child publishes itself in its reserved slot. pid 1 retires a reservation
+// whose parent died before publishing a host child; a real child that arrives after that
+// must not touch the retired (maybe reused) slot or its destroyed IPC task. Its parent
+// died, so the subreaper (pid 1's host process) is now its parent: record the host pid
+// for pid 1 to collect by exact pid, then exit.
+void claim_reservation_or_exit(int pslot, int32_t pid) {
+  const pid_t me = getpid();
+  for (;;) {
+    const uint32_t seq = g->events.load(std::memory_order_acquire);
+    int done = 0;  // 1: recorded; 2: not pid 1's child, nothing here can collect it
+    {
+      shm::Hold h(g->lock);
+      Proc& p = g->procs[pslot];
+      if (p.used && p.pid == pid && !p.exited) {
+        p.host_pid = me;
+        return;
+      }
+      if (::getppid() != g->procs[0].host_pid) {
+        done = 2;
+      } else {
+        for (int32_t& s : g->strays)
+          if (!s) { s = me; done = 1; break; }
+      }
+    }
+    if (done == 1) shm::wake_all(&g->procs[0].child_events);
+    if (done) _exit(127);
+    // Every record is in use. pid 1 frees one only after collecting that child, then bumps
+    // events: wait for it rather than exit unrecorded.
+    shm::wait(&g->events, seq, 50LL * 1000 * 1000);
+  }
 }
 
 // p_comm as XNU sets it at exec: the last component of the full path, before `path` may
@@ -237,16 +370,6 @@ void discard_child(int pslot, int slot, int32_t pid, pid_t host) {
 void set_comm(Proc& p, const char* full_path) {
   const char* base = strrchr(full_path, '/');
   snprintf(p.comm, sizeof p.comm, "%s", base ? base + 1 : full_path);
-}
-
-// An exec of a running process (not a spawned child's first image): NOTE_EXEC.
-void note_exec() {
-  {
-    shm::Hold h(g->lock);
-    self().dyld = {};  // Never report the old image after NOTE_EXEC.
-    self().execs++;
-  }
-  shm::wake_all(&g->events);
 }
 
 Proc* by_pid(int32_t pid) {
@@ -414,7 +537,12 @@ uint8_t tweak_daemon(const char* gpath) {
 }
 
 void init_first(int32_t pid) {
+  // Keep orphaned host children in this guest system, so its first process can reap
+  // them and release their tasks even when their original parent has already exited.
   g = shm::make<Table>();
+  g->subreaper = prctl(PR_SET_CHILD_SUBREAPER, 1) == 0;
+  if (!g->subreaper)
+    logf("ikernel: child subreaper unavailable: %s", strerror(errno));
   g->next_pid = pid + 1;
   g->pressure.store({80, false});  // until the first pressure sample
   shared_slot("personas", 32 * 1024);
@@ -481,10 +609,82 @@ Transfers& transfers() { return g->transfers; }
 
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
 
-bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
+// Called with the process lock held.
+static void remove_helper(Helper** link) {
+  Helper* h = *link;
+  *link = h->next;
+  shm::free(h);
+}
+
+int clone_helper(int (*fn)(void*), void* stack, int flags, void* arg) {
+  if (!g || !g->subreaper || g_self == 0) return clone(fn, stack, flags, arg);
+  Helper* h = shm::make<Helper>();
+  {
+    shm::Hold lock(g->lock);
+    *h = {g->helpers, g_self, self().pid, 0};
+    g->helpers = h;
+  }
+  // Publish before either side returns from clone. Never hold the process
+  // lock across CLONE_VFORK or the operation the helper performs.
+  int pid = clone(fn, stack, flags | CLONE_PARENT_SETTID, arg, &h->host);
+  if (pid < 0) {
+    int error = errno;
+    {
+      shm::Hold lock(g->lock);
+      for (auto** link = &g->helpers; *link; link = &(*link)->next)
+        if (*link == h) { remove_helper(link); break; }
+    }
+    errno = error;
+  }
+  return pid;
+}
+
+int wait_helper(int pid, int* status, bool nohang) {
+  if (!g || !g->subreaper || g_self == 0)
+    return waitpid(pid, status, __WCLONE | (nohang ? WNOHANG : 0));
+  if (!nohang) {
+    siginfo_t info{};
+    if (waitid(P_PID, pid, &info, __WCLONE | WEXITED | WNOWAIT)) return -1;
+  }
+  // Consume and unlink together so an adopted helper cannot be mistaken
+  // for an unrelated guest that later reuses its host PID.
+  shm::Hold lock(g->lock);
+  int result = waitpid(pid, status, __WCLONE | WNOHANG);
+  if (result == pid || (result < 0 && errno == ECHILD)) {
+    for (auto** link = &g->helpers; *link; link = &(*link)->next)
+      if ((*link)->owner == self().pid && (*link)->host == pid) { remove_helper(link); break; }
+  }
+  return result;
+}
+
+void unwatch_exit(ExitWatch* watch) {
+  shm::Hold h(g->lock);
+  for (auto** link = &g->watches; *link; link = &(*link)->next) {
+    if (*link != watch || (*link)->owner != self().pid) continue;
+    *link = watch->next;
+    shm::free(watch);
+    return;
+  }
+}
+
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                 ExitWatch** watch) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
-  if (!p) return false;
+  if (!p) {
+    if (watch && *watch) {
+      *status = (*watch)->status;
+      // The watch snapshot and the slot are handed over under this lock.
+      for (const auto& retired : g->procs)
+        if (retired.cleanup_pending && retired.pid == pid) { *status = retired.status; break; }
+    }
+    return false;
+  }
+  if (watch && !*watch) {
+    *watch = shm::make<ExitWatch>();
+    **watch = {g->watches, self().pid, pid, p->status};
+    g->watches = *watch;
+  }
   *execs = p->execs;
   *forks = p->forks;
   *exited = p->exited;
@@ -562,8 +762,24 @@ bool read_shebang(const char* guest_path, std::vector<std::string>* words) {
 }
 }  // namespace
 
-void exec_image(const char* path_in, const char* invoked_path, const char* const* argv_in,
-                const char* const* envp_in) {
+static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
+  // Single publication point: make standalone dyld's __all_image_info (and NOTE_EXEC for
+  // execve/SETEXEC) visible before waking a START_SUSPENDED parent or entering guest code.
+  {
+    shm::Hold h(g->lock);
+    self().dyld = {dyld.all_image_info_addr, dyld.all_image_info_size, false};
+    if (notify_exec) self().execs++;
+    self().spawn_state.store(1, std::memory_order_release);
+  }
+  if (notify_exec) shm::wake_all(&g->events);
+  shm::futex_wake_all(&self().spawn_state);
+}
+
+// Replaces this process's guest image with `path_in` and enters dyld. When `notify_exec` is
+// true (execve / POSIX_SPAWN_SETEXEC), NOTE_EXEC is published atomically with the new dyld
+// info so observers never see stale pre-exec or cleared state.
+[[noreturn]] void exec_image_impl(const char* path_in, const char* invoked_path, const char* const* argv_in,
+                                  const char* const* envp_in, bool notify_exec) {
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -783,6 +999,12 @@ void exec_image(const char* path_in, const char* invoked_path, const char* const
   loader::Image exe;
   if (int e = loader::map_executable(resolved, &exe)) {
     logf("ikernel: cannot load %s: errno %d", resolved, e);
+    {
+      shm::Hold h(g->lock);
+      self().spawn_err = e;
+    }
+    self().spawn_state.store(2, std::memory_order_release);
+    shm::futex_wake_all(&self().spawn_state);
     on_exit(127 << 8);
     _exit(127);
   }
@@ -846,12 +1068,16 @@ void exec_image(const char* path_in, const char* invoked_path, const char* const
   uint64_t lo, hi;
   uint64_t sp = loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port);
   loader::Image dyld;
-  if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) fatal("cannot load dyld: errno %d", e);
-
-  {
-    shm::Hold h(g->lock);
-    self().dyld = {dyld.all_image_info_addr, dyld.all_image_info_size, false};
+  if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) {
+    {
+      shm::Hold h(g->lock);
+      self().spawn_err = e;
+    }
+    self().spawn_state.store(2, std::memory_order_release);
+    shm::futex_wake_all(&self().spawn_state);
+    fatal("cannot load dyld: errno %d", e);
   }
+  publish_dyld(dyld, notify_exec);
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
   while (true) {
@@ -866,6 +1092,10 @@ void exec_image(const char* path_in, const char* invoked_path, const char* const
   r.pc = dyld.entry;
   r.sp = sp;
   idroid_enter_guest_regs(&r.x[0]);
+}
+
+void exec_image(const char* path_in, const char* invoked_path, const char* const* argv_in, const char* const* envp_in) {
+  exec_image_impl(path_in, invoked_path, argv_in, envp_in, false);
 }
 
 // The host thread that ends this process, 0 while it lives. What on_exit() takes apart, the other
@@ -935,27 +1165,95 @@ void on_exit(int status) {
         g->sb_culprit_exact = false;
       }
     }
+    int task = -1;
     {
       shm::Hold h(g->lock);
-      self().status = status;
-      self().exited = true;  // its task slot may be reused; the entry waits for the reaper
-      if (Proc* parent = by_pid(self().ppid)) {
-        __atomic_store_n(&parent->child_exited, 1, __ATOMIC_RELEASE);
+      Proc& p = self();
+      p.status = status;
+      p.exit_reported = true;
+      if (g_self != 0) wake_parent(p);
+    }
+    uint32_t expected = 0;
+    if (self().spawn_state.compare_exchange_strong(expected, 2, std::memory_order_release))
+      shm::futex_wake_all(&self().spawn_state);
+    torch::on_process_exit();
+
+    // Standalone descendants can outlive the initial process. Once it
+    // leaves, each exiting parent and child participates in the same
+    // handoff. The last of them to publish exit_ready sees both records,
+    // regardless of generation or slot order. A live parent still owns
+    // its child's wait status.
+    struct Pending { int slot, task, pid; };
+    static thread_local Pending pending[kMaxProcs];
+    int count = 0;
+    bool detached;
+    {
+      shm::Hold h(g->lock);
+      Proc& p = self();
+      Proc& initial = g->procs[0];
+      p.exit_ready = true;
+      if (g_self == 0) {
+        initial.exited = true;
+        task = take_task(initial);
+        for (auto& survivor : g->procs)
+          if (survivor.used && !survivor.exited) shm::wake_all(&survivor.child_events);
+      } else if (p.parent_slot == 0 && ::getppid() != initial.host_pid) {
+        initial.exited = true;
+      }
+      detached = initial.exited;
+      if (detached) {
+        // A surviving parent killed by the host never sets exit_ready.
+        // Linux has already reparented its descendants by the time they
+        // can observe that loss. Never trust an unpublished host PID.
+        Proc& recorded = g->procs[p.parent_slot];
+        bool reparented = g_self != 0 && recorded.host_pid > 0 &&
+                          recorded.pid == p.ppid && ::getppid() != recorded.host_pid;
+        if (reparented && p.parent_slot != 0) {
+          // Reparenting also proves that the old parent's readers have
+          // stopped. A living grandparent still owns the host wait.
+          recorded.readers_stopped = true;
+          recorded.defer_release = false;
+          const Proc& grandparent = g->procs[recorded.parent_slot];
+          if (recorded.used && (!grandparent.used || grandparent.pid != recorded.ppid ||
+                                grandparent.exited || grandparent.exit_ready)) {
+            recorded.exited = true;
+            retire(recorded);
+          }
+        }
+        for (int k = 1; k < kMaxProcs; ++k) {
+          Proc& child = g->procs[k];
+          if (child.used && child.exit_ready) {
+            const Proc& parent = g->procs[child.parent_slot];
+            if ((k == g_self && reparented) || !parent.used || parent.pid != child.ppid ||
+                parent.exited || parent.exit_ready) {
+              child.exited = true;
+              child.defer_release = !child.readers_stopped;
+              retire(child);
+            }
+          }
+          if (child.cleanup_pending || (child.used && child.exited && !child.task_gone))
+            pending[count++] = {k, child.task, child.pid};
+        }
       }
     }
-    // (SIGCHLD is posted by the parent's own reaping, once this child is really gone.)
-    shm::wake_all(&g->events);
-    torch::on_process_exit();
-    ipc::task_destroy(self().task, self().pid);
-    {
-      shm::Hold h(g->lock);
-      self().task_gone = true;
+    for (int k = 0; k < count; ++k)
+      finish_cleanup(pending[k].slot, pending[k].task, pending[k].pid);
+    if (task >= 0) ipc::task_destroy(task, self().pid);
+    if (detached) shm::wake_all(&g->events);
+  }
+  // Fileport and other teardown callbacks can take process-local locks.
+  // Finish them before parking siblings that may still own those locks.
+  shm::quiesce_others();
+  if (g && g_self != 0) {
+    shm::Hold h(g->lock);
+    Proc& p = self();
+    p.readers_stopped = true;
+    if (p.defer_release) {
+      p.defer_release = false;
+      release_slot(p);
+      shm::wake_all(&g->events);
     }
   }
-  // Drain sibling threads off shared locks right before _exit() ends the host process.
-  // Running this last avoids inverting against process-local locks taken above (such as
-  // torch::on_process_exit or fileport::port_gone).
-  shm::quiesce_others();
 }
 
 // Host memory pressure as the guest's memorystatus level (kern.memorystatus_level,
@@ -1122,9 +1420,7 @@ void shed_under_pressure() {
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now().time_since_epoch())
                           .count();
-  // Claim this second's look only when actually taking it: poll_children runs on every
-  // process event, and stamping the time on every call would push the next look out forever
-  // exactly while events churn.
+  // Stamp only when sampling, so a stream of child events cannot postpone the next look.
   int64_t last = last_ns.load();
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
@@ -1328,77 +1624,273 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
 
 // A process that is killed (SIGKILL from another guest, from Android, a crash inside the
 // kernel) never gets to say so. Its parent finds out here: called from time to time in
-// every process that has children, it marks those that have died exited (EVFILT_PROC then
-// tells the guest, which reaps them), ends their tasks and posts SIGCHLD for each of them.
-// Returns whether this process has children that run.
-bool poll_children() {
-  // Fast path: one waitid(P_ALL) checks whether any child has exited without taking
-  // g->lock or issuing O(children) waitid(P_PID) syscalls on every g->events wake.
-  siginfo_t any{};
-  const int r = waitid(P_ALL, 0, &any, WEXITED | WNOHANG | WNOWAIT);
-  if (r != 0 && errno == ECHILD) {
-    if (self().pid == 1) shed_under_pressure();
-    return false;
-  }
-  if (r == 0 && any.si_pid == 0) {
-    if (self().pid == 1) shed_under_pressure();
-    return true;
-  }
-
-  struct Child { int slot; pid_t host; int32_t pid; };
+// every process that has children, it marks those that have died exited (EVFILT_PROC
+// then tells the guest, which reaps them) and ends their tasks. Returns whether this
+// process has children that run.
+static bool poll_children(bool* exiting = nullptr) {
+  struct Child { int slot; pid_t host; int32_t pid; bool detached; };
   static thread_local Child kids[kMaxProcs];
-  int n = 0;
+  struct Retired { int slot, task; int32_t pid; };
+  static thread_local Retired retired[kMaxProcs];
+  struct Stray { int idx; int32_t host; };
+  Stray strays[kStrays];
+  int n = 0, nretired = 0, nstrays = 0;
+  bool running = false, has_adopted = false;
+  // One thread of pid 1 at a time collects strays, so a record is freed only by the thread
+  // that collected its child.
+  static std::atomic<bool> collecting{false};
+  const bool collect = g_self == 0 && !collecting.exchange(true, std::memory_order_acquire);
   {
     shm::Hold h(g->lock);
-    for (int k = 0; k < kMaxProcs; ++k) {
+    if (g_self == 0) {
+      for (auto** link = &g->helpers; *link;) {
+        Helper& helper = **link;
+        const Proc& owner = g->procs[helper.owner_slot];
+        if (!owner.used || owner.pid != helper.owner || owner.exited) {
+          // Reparenting can change a clone child's exit signal to SIGCHLD.
+          // __WALL accepts both kinds, always by exact host PID.
+          int result = helper.host ? waitpid(helper.host, nullptr, __WALL | WNOHANG) : 0;
+          if (result == helper.host || (result < 0 && errno == ECHILD)) {
+            remove_helper(link);
+            continue;
+          }
+          running = true;
+        }
+        link = &helper.next;
+      }
+    }
+    if (g_self == 0)
+      for (int i = 0; i < kStrays; ++i) {
+        if (!g->strays[i]) continue;
+        if (collect) strays[nstrays++] = {i, g->strays[i]};
+        else running = true;  // another thread is collecting: look again
+      }
+    for (int k = 1; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
-      // A child that already said it ended is waited for here too: its SIGCHLD is posted once
-      // it is really gone, as XNU does when it becomes waitable.
-      if (!p.used || p.ppid != self().pid || p.host_pid <= 0) continue;
-      kids[n++] = {k, p.host_pid, p.pid};
+      if (p.cleanup_pending) {
+        if (g_self == 0 || g->procs[0].exited) retired[nretired++] = {k, p.task, p.pid};
+        continue;
+      }
+      if (!p.used) continue;
+      // An observer can confirm death before the guest consumes its wait
+      // status. Teardown is independent of that later wait.
+      if (g_self == 0 && p.exited && !p.task_gone && p.parent_slot != 0 && p.host_pid > 0)
+        retired[nretired++] = {k, p.task, p.pid};
+      // One pass even in launchd. A reused slot no longer names the original parent.
+      if (g_self == 0 && p.parent_slot != 0) {
+        const Proc& parent = g->procs[p.parent_slot];
+        if (!parent.used || parent.pid != p.ppid || parent.exited) {
+          if (p.host_pid <= 0) {
+            // The parent died between reserving this slot and publishing a host child.
+            // Retire it; a real child that arrives later fails its claim (see above).
+            p.exited = true;
+            retire(p);
+            retired[nretired++] = {k, p.task, p.pid};
+            continue;
+          }
+          // No caller survives to resume an uncommitted suspended
+          // image or enforce its deadline. A committed suspension belongs
+          // to the guest, even if its original parent is gone.
+          if (p.spawn_pending && p.suspended_spawn && !p.exited) {
+            ::kill(p.host_pid, SIGKILL);
+            if (exiting) *exiting = true;
+          }
+          p.ppid = self().pid;
+          p.parent_slot = 0;
+          p.auto_collect = true;
+          p.spawn_pending = false;
+        }
+      }
+      if ((p.exited && p.task_gone && !p.auto_collect) || p.ppid != self().pid) continue;
+      if (p.spawn_pending || p.host_pid <= 0) {
+        running = true;  // keep polling while the spawning thread owns publication/reaping
+        continue;
+      }
+      if (exiting && p.exit_reported) *exiting = true;
+      has_adopted |= p.auto_collect;
+      kids[n++] = {k, p.host_pid, p.pid, p.auto_collect && !g->subreaper && g_self == 0};
     }
   }
-  bool running = false;
+  for (int i = 0; i < nretired; ++i) finish_cleanup(retired[i].slot, retired[i].task, retired[i].pid);
+  if (nretired) shm::wake_all(&g->events);
+  bool freed = false;
+  for (int i = 0; i < nstrays; ++i) {
+    // Only this exact pid, never a wildcard: unpublished guest children keep their status.
+    siginfo_t si{};
+    int r;
+    do r = waitid(P_PID, static_cast<id_t>(strays[i].host), &si, WEXITED | WNOHANG);
+    while (r != 0 && errno == EINTR);
+    if (r == 0 && si.si_pid == 0) {  // recorded, not yet exited: look again soon
+      running = true;
+      if (exiting) *exiting = true;
+      continue;
+    }
+    if (r != 0 && errno != ECHILD) {  // keep the record and try again on the next pass
+      logf("ikernel: stray host child %d: waitid errno %d", strays[i].host, errno);
+      running = true;
+      continue;
+    }
+    // Collected now, or (ECHILD) nothing is left to collect: only then free the record.
+    shm::Hold h(g->lock);
+    if (g->strays[strays[i].idx] == strays[i].host) g->strays[strays[i].idx] = 0;
+    freed = true;
+  }
+  if (collect) collecting.store(false, std::memory_order_release);
+  if (freed) shm::wake_all(&g->events);  // a rejected child may be waiting for a free record
+  // Probe once for a group of live children without consuming any status.
+  // Adoption and cleanup above must still run. Adopted children can require
+  // an exact ECHILD check even when no new exit is observable.
+  if (n > 1 && !has_adopted) {
+    siginfo_t any{};
+    if (waitid(P_ALL, 0, &any, WEXITED | WNOHANG | WNOWAIT) == 0 && !any.si_pid) {
+      running = true;
+      n = 0;
+    }
+  }
   for (int i = 0; i < n; ++i) {
     siginfo_t si{};
-    // WNOWAIT: the guest's wait4 collects it.
-    if (waitid(P_PID, static_cast<id_t>(kids[i].host), &si, WEXITED | WNOHANG | WNOWAIT) != 0 || si.si_pid == 0) {
+    // First observe death without consuming any status owned by guest wait4.
+    int result = waitid(P_PID, static_cast<id_t>(kids[i].host), &si, WEXITED | WNOHANG | WNOWAIT);
+    // If the host refused subreaper mode, Linux reaps adopted children elsewhere.
+    bool gone = result < 0 && errno == ECHILD && kids[i].detached &&
+                ::kill(kids[i].host, 0) < 0 && errno == ESRCH;
+    if (result < 0 && errno == ECHILD && g_self == 0 && !gone) {
+      // The former parent may have consumed the host status just before
+      // dying. Only a previously confirmed exit permits this recovery.
+      shm::Hold h(g->lock);
+      const Proc& p = g->procs[kids[i].slot];
+      gone = p.used && p.pid == kids[i].pid && p.auto_collect && p.exited;
+    }
+    if (!gone && (result != 0 || si.si_pid == 0)) {
       running = true;
       continue;
     }
     int task = -1;
-    bool posted = false;
+    int32_t dead_pid = -1;
+    bool newly_exited = false, posted = false;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
-      if (!p.used || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
+      if (!p.used || p.spawn_pending || p.pid != kids[i].pid || p.host_pid != kids[i].host) continue;
+      // A host kill can interrupt on_exit between exit_ready and quiescing readers.
+      p.readers_stopped = true;
       if (!p.exited) {
         // It ended without saying so: by a signal of the host's (the guest's own faults and
         // exits are reported by the process itself).
-        logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
-             si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
-        p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
+        if (!p.exit_reported && !p.auto_collect)
+          logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
+               si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
+        // A guest abort reports SIGABRT before the host calls _exit(134).
+        // Only a real host signal supersedes an already reported guest status.
+        if (!gone && si.si_code != CLD_EXITED)
+          p.status = linux_signal_to_darwin(si.si_status) & 0x7f;
+        else if (!p.exit_reported)
+          p.status = (si.si_status & 0xff) << 8;
         p.exited = true;
-        task = take_task(p);
+        if (!p.auto_collect) __atomic_store_n(&self().child_exited, 1, __ATOMIC_RELEASE);
+        newly_exited = true;
       }
-      // SIGCHLD once for this child, whichever place learns of it first.
-      if (!p.sigchld_posted) {
+      if (p.auto_collect) {
+        // No guest wait owns this status. Collect this exact host child before
+        // freeing the slot, even if its former parent already observed the exit.
+        if (!gone && waitpid(p.host_pid, nullptr, WNOHANG) != p.host_pid) {
+          running = true;
+          continue;
+        }
+        retire(p);
+        newly_exited = true;
+      }
+      if (!p.auto_collect && !p.sigchld_posted) {
         p.sigchld_posted = true;
         posted = true;
       }
+      if (!p.task_gone || p.cleanup_pending) { task = p.task; dead_pid = p.pid; }
     }
-    // A zombie the guest has not reaped yet stays here, and WNOWAIT keeps reporting it on every
-    // pass; only the pass that learns of it releases, posts and wakes, so the watcher does not
-    // spin on it until the guest reaps it with wait4.
-    if (task < 0 && !posted) continue;
-    if (task >= 0) ipc::task_destroy(task, kids[i].pid);
-    torch::release_process(static_cast<int32_t>(kids[i].host));
+    if (task >= 0) finish_cleanup(kids[i].slot, task, dead_pid);
     if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
-    shm::wake_all(&g->events);
+    if (newly_exited) {
+      torch::release_process(kids[i].host);
+      shm::wake_all(&self().child_events);
+      shm::wake_all(&g->events);
+    }
   }
   if (self().pid == 1) shed_under_pressure();
   return running;
 }
+
+namespace {
+void* reap_children(void*) {
+  auto* word = &self().child_events;
+  constexpr int64_t kIdleNs = 1000000000;
+  int64_t retry = 1000000;
+  for (;;) {
+    uint32_t seq = word->load(std::memory_order_acquire);
+    bool exiting = false;
+    bool children = poll_children(&exiting);
+    // on_exit may run just before waitid can see the status. Retry briefly
+    // then back off to the normal one-second check for silent host deaths.
+    shm::wait(word, seq, !children ? -1 : exiting ? retry : kIdleNs);
+    retry = exiting && children ? std::min(retry * 2, kIdleNs) : 1000000;
+  }
+  return nullptr;
+}
+
+// Ensure an observer exists before reserving a slot or creating a host child.
+// A concurrent caller must not proceed until thread creation actually succeeds.
+int start_reaper() {
+  for (;;) {
+    uint32_t state = g_reaper.load(std::memory_order_acquire);
+    if (state == kStarted) return 0;
+    if (state == kStarting) {
+      shm::wait(&g_reaper, kStarting, -1);
+      continue;
+    }
+    if (!g_reaper.compare_exchange_strong(state, kStarting)) continue;
+    pthread_t th;
+    int err = create_host_thread(&th, nullptr, reap_children, nullptr);
+    if (!err) pthread_detach(th);
+    g_reaper.store(err ? kIdle : kStarted, std::memory_order_release);
+    shm::futex_wake_all(&g_reaper);
+    return err ? d::err(err) : 0;
+  }
+}
+
+// The spawning thread owns this reservation until publication or abandonment.
+// Never replace the startup deadline with a blocking wait for a stalled host.
+int await_suspended_image(Proc& child, pid_t host, std::chrono::nanoseconds timeout) {
+  using namespace std::chrono;
+  const auto deadline = steady_clock::now() + timeout;
+  int error = d::err(ENOEXEC);
+  for (;;) {
+    uint32_t state = child.spawn_state.load(std::memory_order_acquire);
+    if (state == 1) return 0;
+    if (state == 2) {
+      if (child.spawn_err) error = child.spawn_err;
+      break;
+    }
+    siginfo_t si{};
+    int wr = waitid(P_PID, static_cast<id_t>(host), &si, WEXITED | WNOHANG | WNOWAIT);
+    bool dead = (wr == 0 && si.si_pid) || (wr < 0 && errno == ECHILD);
+    auto remaining = duration_cast<nanoseconds>(deadline - steady_clock::now());
+    if (dead || remaining <= nanoseconds::zero()) {
+      // Publication can race both waitid and the last deadline check.
+      if (child.spawn_state.load(std::memory_order_acquire) != 0) continue;
+      if (dead) break;
+      error = d::ETIMEDOUT_;
+      ::kill(host, SIGKILL);
+      break;
+    }
+    shm::wait(&child.spawn_state, 0, std::min(remaining, nanoseconds(milliseconds(50))).count());
+  }
+  {
+    shm::Hold h(g->lock);
+    child.auto_collect = true;
+    child.spawn_pending = false;
+  }
+  shm::wake_all(&self().child_events);
+  return error;
+}
+}  // namespace
 
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
@@ -1552,6 +2044,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (!found) return trap::Sys::fail(d::EPERM_);
     }
   }
+  if (!setexec) {
+    if (int err = start_reaper()) return trap::Sys::fail(err);
+  }
   char** argv = copy_strings(a[3]);
   const char* spawn_path = canonical;
   const char* added[18];
@@ -1599,7 +2094,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     shm::Hold h(g->lock);
     pslot = -1;
     for (int k = 0; k < kMaxProcs; ++k)
-      if (!g->procs[k].used) { pslot = k; break; }
+      if (!g->procs[k].used && !g->procs[k].cleanup_pending) { pslot = k; break; }
     if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task);
@@ -1609,6 +2104,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.used = true;
     p.pid = pid;
     p.ppid = self().pid;
+    p.parent_slot = g_self;
     p.pgid = self().pgid ? self().pgid : kProcessGroup;
     p.sid = self().sid ? self().sid : kProcessGroup;
     p.host_pgid = self().host_pgid;
@@ -1633,6 +2129,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     shm::wake_all(&g->events);
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
+    p.suspended_spawn = (flags & 0x80) != 0;
+    p.spawn_pending = p.suspended_spawn || want_setpgroup;
     snprintf(p.path, sizeof p.path, "%s", spawn_path);
     set_comm(p, spawn_path);
   }
@@ -1671,7 +2169,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   pid_t host = setexec ? 0 : fork_guest();
   if (host < 0) {
     int e = errno;
-    discard_child(pslot, slot, pid, 0);
+    discard_child(pslot, slot, pid);
     return finish(trap::Sys::fail(d::err(e)));
   }
   if (host > 0) {
@@ -1685,10 +2183,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         kevent::watch_processes();
       }
     }
-    // The watcher may already be asleep having seen no child (its host pid was still zero at
-    // its last poll, and the wake above ran before this one). Wake it now that the pid is
-    // published, so it polls this child and keeps timed polling while it runs, instead of
-    // blocking until an unrelated process event.
+    // Notify kevent watchers of publication. The parent's child observer has
+    // a separate wake below, after process group setup.
     if (published) shm::wake_all(&g->events);
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
@@ -1696,13 +2192,27 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         int32_t want_pgid = spawn_pgroup ? spawn_pgroup : pid;
         if (proc::pgid_of(pid) != want_pgid) {
           ::kill(host, SIGKILL);
-          int st = 0;
-          while (waitpid(host, &st, 0) < 0 && errno == EINTR) {}
-          discard_child(pslot, slot, pid, host);
+          {
+            shm::Hold h(g->lock);
+            Proc& child = g->procs[pslot];
+            child.auto_collect = true;
+            child.spawn_pending = false;
+          }
+          shm::wake_all(&self().child_events);
           return finish(pr);
         }
       }
     }
+    Proc& child = g->procs[pslot];
+    if (flags & 0x80) {
+      if (int error = await_suspended_image(child, host, std::chrono::seconds(30)))
+        return finish(trap::Sys::fail(error));
+    }
+    if ((flags & 0x80) || want_setpgroup) {
+      shm::Hold h(g->lock);
+      child.spawn_pending = false;
+    }
+    shm::wake_all(&self().child_events);
     if (a[0]) memcpy(reinterpret_cast<void*>(a[0]), &pid, 4);
     ILOG(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
     return finish(trap::Sys::ok());
@@ -1711,10 +2221,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // Child (or exec in place).
   if (!setexec) {
     g_self = pslot;
-    {
-      shm::Hold h(g->lock);
-      g->procs[pslot].host_pid = getpid();
-    }
+    claim_reservation_or_exit(pslot, pid);
     ipc::become_task(slot);
     threads::reset_after_fork();
     g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
@@ -1823,9 +2330,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
     guest_signals_set_mask(current_thread(), sigmask);
   }
-  if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(gpath, gpath, argv, envp);
+  exec_image_impl(gpath, gpath, argv, envp, setexec);
 }
 
 // fork(): the child is a copy of this process (the host's fork) with only the calling
@@ -1833,13 +2339,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
 // Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
 trap::Sys fork() {
   if (!may_fork()) return trap::Sys::fail(d::EPERM_);
+  if (int err = start_reaper()) return trap::Sys::fail(err);
   if (guest_sigchld_autoreap()) reap_auto_reaped_children();
   int32_t pid;
   int slot, pslot = -1;
   {
     shm::Hold h(g->lock);
     for (int k = 0; k < kMaxProcs; ++k)
-      if (!g->procs[k].used) { pslot = k; break; }
+      if (!g->procs[k].used && !g->procs[k].cleanup_pending) { pslot = k; break; }
     if (pslot < 0) return trap::Sys::fail(d::EAGAIN_);
     pid = g->next_pid++;
     slot = ipc::task_create_for_spawn(pid, self().task, /*inherit_vm=*/true);
@@ -1849,6 +2356,7 @@ trap::Sys fork() {
     p.used = true;
     p.pid = pid;
     p.ppid = self().pid;
+    p.parent_slot = g_self;
     p.pgid = self().pgid ? self().pgid : kProcessGroup;
     p.sid = self().sid ? self().sid : kProcessGroup;
     p.host_pgid = self().host_pgid;
@@ -1878,29 +2386,24 @@ trap::Sys fork() {
   pid_t host = fork_guest();
   if (host < 0) {
     int e = errno;
-    discard_child(pslot, slot, pid, 0);
+    discard_child(pslot, slot, pid);
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
-    bool published = false;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
       if (p.used && p.pid == pid) {
         p.host_pid = host;
-        published = true;
         kevent::watch_processes();
       }
     }
-    if (published) shm::wake_all(&g->events);  // as in posix_spawn: wake the watcher for this child
+    shm::wake_all(&self().child_events);
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
   g_self = pslot;
-  {
-    shm::Hold h(g->lock);
-    g->procs[pslot].host_pid = getpid();
-  }
+  claim_reservation_or_exit(pslot, pid);
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
@@ -1938,14 +2441,13 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   stay_if_ending();
   threads::kill_others();
   threads::reset_after_fork();
-  kevent::reset_after_fork();
+  kevent::reset_after_exec();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
-  note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
-  exec_image(canonical, invoked, argv, envp);
+  exec_image_impl(canonical, invoked, argv, envp, true);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose
@@ -2531,34 +3033,142 @@ bool take_child_exited() {
   return g && __atomic_exchange_n(&self().child_exited, 0, __ATOMIC_ACQ_REL) != 0;
 }
 
+namespace {
+// wait4 and SIGCHLD autoreap share selection and ownership. A wildcard host
+// wait could consume a failed spawn's status before its caller sees the error.
+// Keep the lock across each nonblocking wait so a recycled PID cannot match.
+trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread) {
+  // A silent host death (e.g. SIGTERM) can leave both the observer and
+  // a wildcard waiter asleep. Keep active waits shorter than the idle scan.
+  constexpr int64_t kPollNs = 50000000;
+  constexpr int64_t kExitRetryNs = 50000;
+  int64_t exit_retry_ns = kExitRetryNs;
+  for (;;) {
+    uint32_t ev = self().child_events.load(std::memory_order_acquire);
+    bool live = false, exiting = false, posted = false;
+    pid_t wait_host = 0;
+    int slot = -1;
+    int task = -1;
+    int32_t pid = 0;
+    pid_t host = 0;
+    {
+      shm::Hold h(g->lock);
+      for (auto& p : g->procs) {
+        if (!p.used || p.auto_collect || p.ppid != self().pid) continue;
+        if (selector > 0 && p.pid != selector) continue;
+        if (selector == 0 && p.pgid != self().pgid) continue;
+        if (selector < -1 && p.pgid != -static_cast<int64_t>(selector)) continue;
+        if (p.spawn_pending || p.host_pid <= 0) {
+          live = true;
+          continue;
+        }
+        if (g_self != 0 && !p.exited) {
+          // Save the final status before a consuming syscall. Even if the
+          // caller dies immediately after waitpid, pid 1 can distinguish a
+          // consumed zombie from a running orphan and finish retirement.
+          siginfo_t info{};
+          int flags = WEXITED | WNOWAIT | WNOHANG;
+          if (options & WUNTRACED) flags |= WSTOPPED;
+          int r;
+          do r = waitid(P_PID, p.host_pid, &info, flags);
+          while (r < 0 && errno == EINTR && !guest_signal_has_pending(thread));
+          if (r < 0) {
+            if (errno == ECHILD) continue;
+            return trap::Sys::fail(d::err(errno));
+          }
+          if (!info.si_pid) {
+            live = true;
+            exiting |= p.exit_reported;
+            if (selector > 0) wait_host = p.host_pid;
+            continue;
+          }
+          if (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
+            if (info.si_code != CLD_EXITED)
+              p.status = linux_signal_to_darwin(info.si_status) & 0x7f;
+            else if (!p.exit_reported)
+              p.status = (info.si_status & 0xff) << 8;
+            p.readers_stopped = true;
+            p.exited = true;
+          }
+        }
+        do {
+          host = waitpid(p.host_pid, &st, WNOHANG | (options & WUNTRACED));
+          if (host < 0 && errno == EINTR && guest_signal_has_pending(thread))
+            return trap::Sys::fail(d::EINTR_);
+        } while (host < 0 && errno == EINTR);
+        if (host < 0) {
+          if (errno != ECHILD) return trap::Sys::fail(d::err(errno));
+          continue;
+        }
+        if (!host) {
+          live = true;
+          exiting |= p.exit_reported;
+          if (selector > 0) wait_host = p.host_pid;
+          continue;
+        }
+        pid = p.pid;
+        // Return a Darwin status. A guest abort can end in a normal host
+        // _exit(134). The reported signal is already in Darwin numbering,
+        // even when wait4 wins the race with the observer.
+        if (WIFEXITED(st) && p.exit_reported && WIFSIGNALED(p.status))
+          st = p.status;
+        else
+          st = wait_status_to_darwin(st);
+        if (WIFEXITED(st) || WIFSIGNALED(st)) {
+          p.readers_stopped = true;
+          p.exited = true;
+          p.status = st;
+          posted = !p.sigchld_posted;
+          slot = static_cast<int>(&p - g->procs);
+          retire(p);
+          task = p.task;
+        }
+        break;
+      }
+    }
+    if (pid) {
+      if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
+      if (task >= 0) finish_cleanup(slot, task, pid);
+      if (WIFEXITED(st) || WIFSIGNALED(st)) {
+        torch::release_process(host);
+        shm::wake_all(&self().child_events);
+        shm::wake_all(&g->events);
+      }
+      return trap::Sys::ok(static_cast<uint64_t>(pid));
+    }
+    if (!live) return trap::Sys::fail(d::ECHILD_);
+    if (options & WNOHANG) return trap::Sys::ok(0);
+    if (guest_signal_has_pending(thread)) return trap::Sys::fail(d::EINTR_);
+    if (wait_host) {
+      // A published, specific child can be waited for directly. Do not
+      // consume its status here. A competing waiter may win, so recheck
+      // the guest PID and collect only under the process lock above.
+      siginfo_t info{};
+      int flags = WEXITED | WNOWAIT;
+      if (options & WUNTRACED) flags |= WSTOPPED;
+      threads::BlockingGuard bg;
+      if (waitid(P_PID, static_cast<id_t>(wait_host), &info, flags) < 0) {
+        if (errno == EINTR && guest_signal_has_pending(thread)) return trap::Sys::fail(d::EINTR_);
+        if (errno != EINTR && errno != ECHILD) return trap::Sys::fail(d::err(errno));
+      }
+      continue;
+    }
+    // on_exit wakes us just before the host makes the status waitable. There
+    // may be no further wake until the observer polls. Retry promptly during
+    // that gap, backing off if the child stalls while exiting.
+    threads::BlockingGuard bg;
+    shm::wait(&self().child_events, ev, exiting ? exit_retry_ns : kPollNs);
+    if (!exiting) exit_retry_ns = kExitRetryNs;
+    else if (exit_retry_ns < kPollNs) exit_retry_ns = std::min(exit_retry_ns * 2, kPollNs);
+  }
+}
+}  // namespace
+
 void reap_auto_reaped_children() {
   int st = 0;
   for (;;) {
-    pid_t r = waitpid(-1, &st, WNOHANG);
-    if (r <= 0) break;
-    int32_t out_pid = 0;
-    int reap_task = -1;
-    bool posted = false;
-    {
-      shm::Hold h(g->lock);
-      Proc* p = by_host_pid(r);
-      if (p) {
-        out_pid = p->pid;
-        if (WIFEXITED(st) || WIFSIGNALED(st)) {
-          p->exited = true;
-          p->used = false;
-          reap_task = take_task(*p);
-          // SIGCHLD once for this child, whichever place learns of it first.
-          if (!p->sigchld_posted) {
-            p->sigchld_posted = true;
-            posted = true;
-          }
-        }
-      }
-    }
-    if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
-    if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
-    if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
+    auto result = wait_child(-1, WNOHANG, st, nullptr);
+    if (result.err || !result.v0) break;
   }
 }
 
@@ -2567,53 +3177,37 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   const bool autoreap = guest_sigchld_autoreap();
   if (autoreap) reap_auto_reaped_children();
   int32_t gpid = static_cast<int32_t>(a[0]);
-  pid_t hpid = -1;
-  if (gpid > 0) {
-    shm::Hold h(g->lock);
-    Proc* p = by_pid(gpid);
-    if (!p || p->ppid != self().pid) return trap::Sys::fail(d::ECHILD_);
-    hpid = p->host_pid;
-  }
   int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
   for (;;) {
     int st = 0;
-    pid_t r;
-    do {
-      threads::BlockingGuard bg(!(options & WNOHANG));
-      r = waitpid(hpid, &st, options);
-      if (r < 0 && errno == EINTR && guest_signal_has_pending(c.th))
-        return trap::Sys::fail(d::EINTR_);
-    } while (r < 0 && errno == EINTR);
-    if (r < 0) return trap::Sys::fail(d::err(errno));
-    if (r == 0) return trap::Sys::ok(0);
-    int32_t out_pid = 0;
-    int reap_task = -1;
-    bool posted = false;
-    {
-      shm::Hold h(g->lock);
-      Proc* p = by_host_pid(r);
-      if (p) {
-        out_pid = p->pid;
-        if (WIFEXITED(st) || WIFSIGNALED(st)) {
-          p->exited = true;
-          p->used = false;
-          reap_task = take_task(*p);
-          if (!p->sigchld_posted) {
-            p->sigchld_posted = true;
-            posted = true;
-          }
-        }
-      }
-    }
-    if (posted) post_signal(self_pid(), 20 /*SIGCHLD*/);
-    if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
-    if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
+    auto result = wait_child(gpid, options, st, c.th);
+    if (result.err || !result.v0) return result;
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
-    int dst = wait_status_to_darwin(st);
-    if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
+    if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &st, 4);
     if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
-    return trap::Sys::ok(static_cast<uint64_t>(out_pid));
+    return result;
   }
+}
+
+// Give SIGKILL a short chance to take effect, then wake the observer
+// that confirms host death. The target may have been reaped meanwhile.
+static void wake_after_kill(int32_t gpid, pid_t hpid) {
+  for (int i = 0; i < 50; ++i) {
+    char path[40], buf[128];
+    path::format_proc_pid(path, sizeof path, hpid, "/stat");
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) break;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) break;
+    buf[n] = 0;
+    const char* paren = strrchr(buf, ')');
+    if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
+    usleep(2000);
+  }
+  shm::Hold h(g->lock);
+  Proc* victim = by_pid(gpid);
+  if (victim && victim->host_pid == hpid) wake_parent(*victim);
 }
 
 // The action of XNU's proc_terminate(pid, &sig): it sends the chosen signal and its caller
@@ -2629,23 +3223,7 @@ int terminate_process(int32_t gpid) {
     hpid = p->host_pid;
   }
   if (::kill(hpid, SIGKILL) != 0) return d::err(errno);
-  // The same completion as kill's SIGKILL: its parent looks for dead children when the
-  // process events change, so wait briefly for the host side to become a zombie and wake
-  // the waiters.
-  for (int i = 0; i < 50; ++i) {
-    char path[40], buf[128];
-    path::format_proc_pid(path, sizeof path, hpid, "/stat");
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) break;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n <= 0) break;
-    buf[n] = 0;
-    const char* paren = strrchr(buf, ')');
-    if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
-    usleep(2000);
-  }
-  shm::wake_all(&g->events);
+  wake_after_kill(gpid, hpid);
   return 0;
 }
 
@@ -2727,24 +3305,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     return trap::Sys::ok();
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
-  if (sig == SIGKILL) {
-    // Its parent looks for dead children when the process events change: tell it once
-    // the process is gone (a moment; not waited for longer).
-    for (int i = 0; i < 50; ++i) {
-      char path[40], buf[128];
-      path::format_proc_pid(path, sizeof path, hpid, "/stat");
-      int fd = open(path, O_RDONLY | O_CLOEXEC);
-      if (fd < 0) break;
-      ssize_t n = read(fd, buf, sizeof buf - 1);
-      close(fd);
-      if (n <= 0) break;
-      buf[n] = 0;
-      const char* paren = strrchr(buf, ')');
-      if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
-      usleep(2000);
-    }
-    shm::wake_all(&g->events);
-  }
+  if (sig == SIGKILL) wake_after_kill(gpid, hpid);
   return trap::Sys::ok();
 }
 

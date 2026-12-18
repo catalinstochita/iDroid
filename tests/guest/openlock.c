@@ -51,6 +51,35 @@ static void interrupted(int reader, char *path) {
   puts("interrupted writer: ok");
 }
 
+// The parent holds a shared lock throughout. An interrupted exclusive
+// open must not truncate the file or leave another guest wait target.
+static void killed_opener(int reader, const char *path) {
+  int ready[2];
+  assert(pipe(ready) == 0);
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    close(ready[0]);
+    close(reader);
+    assert(write(ready[1], "x", 1) == 1);
+    open(path, O_RDWR | O_EXLOCK | O_TRUNC);
+    _exit(1);
+  }
+  close(ready[1]);
+  char byte;
+  assert(read(ready[0], &byte, 1) == 1);
+  close(ready[0]);
+  usleep(50000);
+  int status;
+  assert(waitpid(child, &status, WNOHANG) == 0);
+  assert(!kill(child, SIGKILL));
+  assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+  assert(waitpid(-1, &status, WNOHANG) == -1 && errno == ECHILD);
+  char buf[3];
+  assert(pread(reader, buf, 3, 0) == 3 && !memcmp(buf, "old", 3));
+  puts("killed exclusive opener: ok");
+}
+
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
 
 static int sockets(void) {
@@ -594,6 +623,7 @@ int main(int argc, char **argv) {
   record_lock(reader, path, source);
   assert(flock(reader, LOCK_SH) == 0);
   interrupted(reader, path);
+  killed_opener(reader, path);
   mapped_reader();
   denied_truncate();
   guest_permissions(argv[0]);

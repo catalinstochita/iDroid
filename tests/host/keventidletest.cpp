@@ -46,24 +46,24 @@ void clear_ready_hook(uint32_t, uint64_t) {}
 
 namespace proc {
 static std::atomic<uint32_t> g_proc_events{0};
-static std::atomic<uint32_t> g_child_scans{0}, g_execs{0};
+static std::atomic<uint32_t> g_event_lookups{0}, g_execs{0};
 int32_t self_pid() { return 100; }
-std::atomic<uint32_t>* events_word() { return &g_proc_events; }
+std::atomic<uint32_t>* events_word() {
+  ++g_event_lookups;
+  return &g_proc_events;
+}
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
-bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status) {
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status, ExitWatch**) {
   if (pid != 101) return false;
   *execs = g_execs.load();
   *forks = 0;
   *exited = false;
   *status = 0;
   return true;
-}
-bool poll_children() {
-  ++g_child_scans;
-  return false;
 }
 }  // namespace proc
 
@@ -262,7 +262,7 @@ int main() {
   // 5. A leaf process ignores foreign process events until the first EVFILT_PROC.
   shm::wake_all(&proc::g_proc_events);
   sleep_ms(50);
-  check(proc::g_child_scans.load() == 0, "foreign process event does not wake an unused process watcher");
+  check(proc::g_event_lookups.load() == 0, "unused process watcher stays off the shared event word");
   Kevent64 watch{}, event{};
   watch.ident = 101;
   watch.filter = -5;          // EVFILT_PROC
@@ -280,6 +280,7 @@ int main() {
   check(!note.err && note.v0 == 1 && event.ident == watch.ident && event.fflags == watch.fflags &&
             !(event.flags & 0x4000),
         "first EVFILT_PROC delivers NOTE_EXEC");
+  check(proc::g_event_lookups.load() > 0, "active process watcher uses the shared event word");
 
   // 6. One-shot epoll registration shared by two filters. Delivering WRITE
   // must rearm the other watch without another kevent change from the guest.

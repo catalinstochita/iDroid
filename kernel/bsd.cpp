@@ -405,7 +405,7 @@ int write_denied(const char* path, int fd, uid_t uid, gid_t gid) {
 int reopen_last_slot(int path, int flags) {
   pid_t parent = getpid();
   alignas(16) char stack[16384];
-  int pid = clone([](void* arg) -> int {
+  int pid = proc::clone_helper([](void* arg) -> int {
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != *static_cast<pid_t*>(arg)) return 1;
     for (;;) poll(nullptr, 0, -1);
   }, stack + sizeof stack, 0, &parent);
@@ -420,7 +420,7 @@ int reopen_last_slot(int path, int flags) {
   int result = open(link, flags);
   error = errno;
   kill(pid, SIGKILL);
-  while (waitpid(pid, nullptr, __WCLONE) < 0 && errno == EINTR) {}
+  while (proc::wait_helper(pid, nullptr) < 0 && errno == EINTR) {}
   errno = error;
   return result;
 }
@@ -620,12 +620,12 @@ int wait_open(ThreadHost* th, int child, int receiver) {
   pollfd event{receiver, POLLIN, 0};
   int status;
   for (;;) {
-    int result = waitpid(child, &status, __WCLONE | WNOHANG);
+    int result = proc::wait_helper(child, &status, true);
     if (result == child) return WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
     if (result < 0 && errno != EINTR) return errno;
     if (guest_signal_has_pending(th)) {
       kill(child, SIGKILL);
-      while (waitpid(child, &status, __WCLONE) < 0 && errno == EINTR) {}
+      while (proc::wait_helper(child, &status) < 0 && errno == EINTR) {}
       return EINTR;
     }
     // Bound the gap if the signal arrived just before entering poll.
@@ -663,7 +663,7 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
     constexpr size_t size = 64 * 1024;
     void* stack = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     child = stack == MAP_FAILED ? -1 :
-        clone(acquire_open, static_cast<char*>(stack) + size, 0, &request);
+        proc::clone_helper(acquire_open, static_cast<char*>(stack) + size, 0, &request);
     error = errno;
     if (stack != MAP_FAILED) munmap(stack, size);
     close(pair[1]);
@@ -892,6 +892,15 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
   return 0;
 }
 
+// Match ATTR_CMN_FILEID on each mount, including a root found by openbyid_np.
+void stat_volume(const char* host, d::stat64_* st) {
+  bool root;
+  if (int32_t dev = volume_dev(host, &root); dev >= 0) {
+    st->dev = dev;
+    if (root && S_ISDIR(st->mode)) st->ino = 2;
+  }
+}
+
 Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr) {
   struct stat st;
   int r;
@@ -926,7 +935,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
   if (int64_t sec, nsec; (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
                          d::get_guest_crtime(host_path, -1, follow, &sec, &nsec))
     gp<d::stat64_>(out)->birthtime = {sec, nsec};
-  if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
+  stat_volume(host_path, gp<d::stat64_>(out));
   return Sys::ok();
 }
 
@@ -1035,10 +1044,10 @@ void* map_file(void* addr, size_t len, int prot, int flags, int fd, off_t off,
   MapRequest request{addr, len, prot, flags, mode, fd, ownership == MappingLock::Unknown, off, {}};
   path::format_proc_self_fd(request.path, sizeof request.path, fd);
   alignas(16) char stack[16384];
-  int pid = clone(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+  int pid = proc::clone_helper(map_reopened, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
   if (pid < 0) return MAP_FAILED;
   int result;
-  do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
+  do result = proc::wait_helper(pid, &status); while (result < 0 && errno == EINTR);
   if (result < 0) return MAP_FAILED;
   if (WIFEXITED(status) && !WEXITSTATUS(status)) {
     record_meta();
@@ -1287,10 +1296,16 @@ Sys do_fcntl(const uint64_t* a) {
           if (marked()) len -= suffix;
         }
       }
+      if (const char* prefix = cmd == 102 ? firmlink_mount(guest) : nullptr) {
+        size_t offset = strlen(prefix);
+        if (len + offset >= 1024) return Sys::fail(d::ENAMETOOLONG_);
+        memmove(guest + offset, guest, len);
+        memcpy(guest, prefix, offset);
+        len += offset;
+      }
       if (len > 1023) len = 1023;
-      memcpy(gp<char>(arg), guest, len);
-      gp<char>(arg)[len] = '\0';
-      return Sys::ok();
+      guest[len] = '\0';
+      return copy_out(arg, guest, len + 1) ? Sys::ok() : Sys::fail(d::EFAULT_);
     }
     case 99: {  // F_PUNCHHOLE, fpunchhole_t from Darwin sys/fcntl.h
       struct Range { uint32_t flags, reserved; int64_t offset, length; } range;
@@ -1494,7 +1509,7 @@ Sys do_getdirentries64(const uint64_t* a) {
   // without it there is nothing to put a listed entry under, and no table to fill.
   char dir[path::kMax];
   if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
-    const uint8_t* block = gp<const uint8_t>(a[1]);
+    uint8_t* block = gp<uint8_t>(a[1]);
     const int32_t fsid = volume_dev(static_cast<int>(a[0]));
     char g[path::kMax];
     const size_t dlen = (dir[0] == '/' && dir[1] == '\0') ? 0 : strlen(dir);
@@ -1504,14 +1519,33 @@ Sys do_getdirentries64(const uint64_t* a) {
       const size_t base_len = dlen + 1;
       size_t at = 0;
       bsd_fd::Listed e;
-      while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
-        // "." and ".." are the folder itself and its parent, not entries of it: a path built
-        // from one names a folder other than the one the id is kept under.
-        if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
+      const uint64_t root_id = 2;
+      while (at < static_cast<size_t>(n)) {
+        size_t record = at;
+        if (!bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) break;
+        if (!e.namlen) continue;
+        if (bsd_fd::listed_is_dot(e)) {
+          // Match stat(".") and stat(".."), even at the guest root.
+          bool root = volume_root(dir);
+          if (e.namlen == 2 && dlen) {
+            char* slash = strrchr(dir, '/');
+            root = slash == dir;
+            if (slash && !root) {
+              *slash = 0;
+              root = volume_root(dir);
+              *slash = '/';
+            }
+          }
+          if (root) memcpy(block + record, &root_id, sizeof root_id);
+          continue;
+        }
         if (base_len + e.namlen < sizeof g) {
           memcpy(g + base_len, e.name, e.namlen);
           g[base_len + e.namlen] = '\0';
-          note_inode_path(fsid, e.ino, g);
+          struct stat entry;
+          if (volume_root(g) && !fstatat(static_cast<int>(a[0]), e.name, &entry, AT_SYMLINK_NOFOLLOW) &&
+              S_ISDIR(entry.st_mode)) memcpy(block + record, &root_id, sizeof root_id);
+          else note_inode_path(fsid, e.ino, g);
         }
       }
     }
@@ -1973,11 +2007,11 @@ Sys checked_truncate(const char* name, int64_t length) {
     // a private file table without dropping the caller's record locks.
     request.private_table = true;
     alignas(16) char stack[16384];
-    int pid = clone(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
+    int pid = proc::clone_helper(run, stack + sizeof stack, CLONE_VM | CLONE_VFORK, &request);
     shm::clear_tid_cache();
     if (pid < 0) return host(-1);
     int status, result;
-    do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
+    do result = proc::wait_helper(pid, &status); while (result < 0 && errno == EINTR);
     if (result < 0) return host(-1);
     error = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
   }
@@ -2487,8 +2521,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
         if (int64_t sec, nsec; d::get_guest_crtime(hp, fd, true, &sec, &nsec))
           gp<d::stat64_>(a[1])->birthtime = {sec, nsec};
-        int32_t dev = hp ? volume_dev(hp) : volume_dev(fd);
-        if (dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
+        if (hp) stat_volume(hp, gp<d::stat64_>(a[1]));
+        else if (int32_t dev = volume_dev(fd); dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
       }
       return Sys::ok();
     }
@@ -3341,6 +3375,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // here in any case - an object number is a file that already exists - so it is dropped
       // and the truncation is the descriptor's own, once the descriptor is known to be right.
       const int destructive = lflags & (O_TRUNC | O_APPEND);
+      // getattrlist returns object 2 for a volume root. revisiond reopens
+      // that directory by ID before it will store a document version. It
+      // has no entry in the inode cache and its Linux inode need not be 2.
+      const char* root = ino == 2 ? mount_point(fsid) : nullptr;
+      if (ino == 2 && !root) return Sys::fail(d::ENOENT_);
+      char guest[path::kMax], local[path::kMax];
       auto try_open = [&](const char* guest, int* err_out, bool* stale_out) -> int {
         *stale_out = false;
         char host[path::kMax];
@@ -3381,8 +3421,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // come from a call that answers with one of this kernel's own (stat's st_dev,
         // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
         struct stat got;
-        if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
-            volume_dev(host) != fsid) {
+        if (fstat(fd, &got) != 0 || volume_dev(host) != fsid ||
+            (root ? !S_ISDIR(got.st_mode) || !fd_guest_path(fd, local) || strcmp(local, root) != 0
+                  : static_cast<uint64_t>(got.st_ino) != ino)) {
           close(fd);
           *err_out = d::ENOENT_;
           *stale_out = true;
@@ -3390,19 +3431,20 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         return fd;
       };
-      char guest[path::kMax], local[path::kMax];
       int fd = -1;
       int err = d::ENOENT_;
       bool stale = true;
-      const bool cached = lookup_inode_path(fsid, ino, guest, sizeof guest);
-      if (cached) {
+      const bool cached = !root && lookup_inode_path(fsid, ino, guest, sizeof guest);
+      if (root) {
+        fd = try_open(root, &err, &stale);
+      } else if (cached) {
         fd = try_open(guest, &err, &stale);
         if (fd < 0 && stale && lookup_local_inode_path(fsid, ino, local, sizeof local) &&
             strcmp(local, guest) != 0) {
           fd = try_open(local, &err, &stale);
         }
       }
-      if (fd < 0 && stale) {
+      if (!root && fd < 0 && stale) {
         if (find_inode_path(fsid, ino, guest, sizeof guest, cached ? guest : nullptr)) {
           fd = try_open(guest, &err, &stale);
         } else {
@@ -3432,7 +3474,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
                volume_dev(hp) == dev && static_cast<uint64_t>(st.st_ino) == a[3];
       };
       char cached[path::kMax], local[path::kMax];
-      const char* known = loader::known_path(fsid[0], a[3]);
+      // APFS object 2 names the mount itself. Don't walk its contents.
+      const char* known = a[3] == 2 ? mount_point(dev) : loader::known_path(fsid[0], a[3]);
       if (!known && lookup_inode_path(dev, a[3], cached, sizeof cached)) {
         if (matches_live(cached)) {
           known = cached;
@@ -3449,9 +3492,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!known && find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
         known = walked;
       }
-      // Object 2 is a volume's root directory (Foundation finds the volume of a file
-      // this way before replacing it atomically).
-      if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));
       if (!known) {
         ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
         return Sys::fail(d::ENOENT_);
@@ -3463,16 +3503,6 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok(len);
     }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
-    case B_fsctl: case B_ffsctl: {
-      // (path or fd, request, data, options): file-system private requests (APFS 'J'
-      // group, ...). Reads answer zeroes: no snapshot, sealed state or device status.
-      uint32_t req = static_cast<uint32_t>(a[1]);
-      uint32_t len = (req >> 16) & 0x1FFF;
-      ILOG(kMissing, "%s request %#x ('%c' %u, %u bytes): zeroes", bsd_name(n), req,
-           static_cast<char>((req >> 8) & 0xFF), req & 0xFF, len);
-      if ((req & 0x40000000u) && a[2] && len) memset(gp<uint8_t>(a[2]), 0, len);
-      return Sys::ok();
-    }
     case B_proc_info: return proc_info(c, a);
     case B_proc_info_extended_id: return proc_info_extended_id(c, a);
     default: {

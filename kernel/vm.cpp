@@ -873,4 +873,8 @@ void after_fork() { g_lock.unlock(); }
 
 void reset_reclaim_lock_after_fork() { new (&g_reclaim_lock) Lock(); }
 
+void share_before_fork() { g_share_lock.lock(); }
+
+void share_after_fork() { g_share_lock.unlock(); }
+
 }  // namespace idroid::vm

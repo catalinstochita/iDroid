@@ -55,7 +55,8 @@ uint32_t signal_posts(int32_t pid, int dsig) {
 }
 void set_signal_watched(bool) {}
 uint32_t watch_signal(int32_t) { return 0; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 bool poll_children() { return false; }
 }  // namespace proc
 

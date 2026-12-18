@@ -90,6 +90,7 @@ struct Knote {
   uint64_t edge_token;
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
+  proc::ExitWatch* exit_watch;
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
   int32_t p_status;           // its exit status
@@ -697,6 +698,7 @@ void attach_knote(int i, int kq) {
 void detach_knote(int i) {
   Knote& k = g_knotes[i];
   if (!k.used) return;
+  if (k.exit_watch) proc::unwatch_exit(k.exit_watch);
   timer_list_remove(i);
   uint16_t prev = k.kq_prev, next = k.kq_next;
   if (prev) g_knotes[prev - 1].kq_next = next;
@@ -865,14 +867,13 @@ void proc_check(int i) {
   Knote& k = g_knotes[i];
   uint32_t execs, forks;
   bool exited;
-  int32_t status;
+  int32_t status = k.p_status;
   uint32_t notes = 0;
-  if (proc::event_state(static_cast<int32_t>(k.kev.ident), &execs, &forks, &exited, &status)) {
+  if (proc::event_state(static_cast<int32_t>(k.kev.ident), &execs, &forks, &exited, &status, &k.exit_watch)) {
     if (execs != k.p_execs) { notes |= NOTE_EXEC; k.p_execs = execs; }
     if (forks != k.p_forks) { notes |= NOTE_FORK; k.p_forks = forks; }
   } else {
     exited = true;  // reaped meanwhile
-    status = k.p_status;
   }
   if (exited && !(k.p_pending & NOTE_EXIT) && !(k.kev.flags & EV_EOF)) { notes |= NOTE_EXIT; k.p_status = status; }
   notes &= (k.kev.fflags | NOTE_EXIT);  // exit is always reported
@@ -896,21 +897,19 @@ pthread_t g_proc_thread;
 std::atomic<int32_t> g_proc_watch_pid{0};
 
 void* proc_main(void*) {
-  std::atomic<uint32_t>* w = proc::events_word();
-  if (!w) return nullptr;
   // Until the first child or EVFILT_PROC there is nothing to scan on another
-  // process's exec, fork or exit. Pid 1 also checks memory pressure.
+  // process's exec, fork or exit. Pid 1 watches from startup.
   const int32_t pid = proc::self_pid();
   if (pid > 1) {
     int32_t seen;
     while ((seen = g_proc_watch_pid.load(std::memory_order_acquire)) != pid)
       futex_call(&g_proc_watch_pid, FUTEX_WAIT_PRIVATE, seen);
   }
+  std::atomic<uint32_t>* w = proc::events_word();
+  if (!w) return nullptr;
   while (true) {
     uint32_t seq = w->load();
-    // Children that were killed: looked for whenever something happens to a process and,
-    // while there are children, once a second.
-    bool children = proc::poll_children();
+    // The parent's observer publishes confirmed exits to this event word.
     {
       KevHold h;
       for (int i = 0; i < g_knote_end; ++i)
@@ -919,7 +918,7 @@ void* proc_main(void*) {
           else if (g_knotes[i].kev.filter == EVFILT_SIGNAL) sig_check(i);
         }
     }
-    shm::wait(w, seq, children ? 1000000000ll : -1);
+    shm::wait(w, seq, -1);
   }
   return nullptr;
 }
@@ -1172,7 +1171,7 @@ int apply(int kq, const Kev& c) {
         uint32_t execs, forks;
         bool exited;
         int32_t status;
-        if (!proc::event_state(static_cast<int32_t>(c.ident), &execs, &forks, &exited, &status)) {
+        if (!proc::event_state(static_cast<int32_t>(c.ident), &execs, &forks, &exited, &status, &k.exit_watch)) {
           detach_knote(i);
           return d::ESRCH_;
         }
@@ -2144,11 +2143,7 @@ void after_fork(bool child) {
   else g_edge_lock.unlock();
 }
 
-void reset_after_fork() {
-  new (&g_lock) Lock();
-  new (&g_edge_lock) Lock();
-  g_kev_wakes = nullptr;
-  g_busy_waiters = 0;
+static void reset_queues(bool exec) {
   for (auto& w : g_sock_connecting)
     if (w) w = 0;
   // Spawn file actions can replace inherited descriptors without fd_closed.
@@ -2159,6 +2154,18 @@ void reset_after_fork() {
   g_timer_wake_mono_ns = UINT64_MAX;
   for (auto& w : g_ever_tracked_fd)
     if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
+  // The host epoll instance survives exec. Detach this image's watches
+  // before discarding the tables. A fork child must leave its parent's
+  // watches alone and only close the inherited duplicates below.
+  if (exec) {
+    for (int i = 0; i < g_knote_end; ++i) {
+      auto& k = g_knotes[i];
+      if (!k.used) continue;
+      if (k.exit_watch) proc::unwatch_exit(k.exit_watch);
+      if (k.in_epoll) epoll_ctl(g_epoll, EPOLL_CTL_DEL, static_cast<int>(k.kev.ident), nullptr);
+      if (k.edge_fd >= 0) unwatch_edge(k);
+    }
+  }
   for (int i = 0; i < g_edge_fd_count; ++i) close(g_edge_fds[i]);
   g_edge_fd_count = 0;
   const pid_t pid = getpid();
@@ -2215,10 +2222,26 @@ void reset_after_fork() {
   g_queue_fds.clear();
   g_replacing.clear();
   g_workq_kq = -1;
+  g_wl_watch_armed = false;
+}
+
+void reset_after_fork() {
+  new (&g_lock) Lock();
+  new (&g_edge_lock) Lock();
+  g_kev_wakes = nullptr;
+  g_busy_waiters = 0;
+  reset_queues(false);
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
   g_threads_started = false;
-  g_wl_watch_armed = false;
+}
+
+void reset_after_exec() {
+  // Host helpers survive exec. Keep their lock, threads and epoll instance.
+  // proc_main and EV_DELETE must finish accessing each watch before removal.
+  KevHold hold;
+  reset_queues(true);
+  kick_timers();
 }
 
 void wake_timers() { kick_timers(); }

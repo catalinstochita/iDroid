@@ -70,10 +70,10 @@ index c52ffd018e10417384c8a56bd36f467b81e5acf9..4aa087b6162cefc398112800b7670a8c
              PrecisionNote::DeviceDepthBias => Degradation::DeviceDepthBias,
              PrecisionNote::SwizzledOpaqueBlackBorder => Degradation::SwizzledOpaqueBlackBorder,
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..eb2e07825438579779ab586052f967712ec3f5c2 100644
+index c731b83149e8a53100a4c69294d81dc1730b979a..84f071879a198e68945521e49815318b566b48d4 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -2127,6 +2127,12 @@ unsafe fn description(
+@@ -2135,6 +2135,12 @@ unsafe fn description(
          unsafe { DeviceDescription::query(instance, raw, ApiVersion::from_packed(floor::VERSION)) };
      described
          .and_then(|description| description.with_enabled(&floor::shader_enables(capabilities)))
@@ -87,10 +87,10 @@ index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..eb2e07825438579779ab586052f96771
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..1d9f39941a6e252f388b395b143e91da69f437d5 100644
+index f802c103a43cf17fe2f25a9f08e86f37a1e26d37..7e193b550f85bb3ea94a49f7152b419f67d2403e 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1001,7 +1001,11 @@ pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => Alph
+@@ -1004,7 +1004,11 @@ pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => Alph
  /// [`SMALL_WORKGROUP`] threads, not Metal's 1024 (the translator caps a kernel's threadgroup by
  /// the device's limit, and a dispatch of more is refused). A phone's system needs more of such
  /// a device than these (it blends into `R32Float`, which the G78 does not), so the floor
