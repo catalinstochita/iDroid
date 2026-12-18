@@ -18,10 +18,9 @@ import android.util.Log;
 import android.webkit.MimeTypeMap;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Locale;
 
 /**
@@ -49,8 +48,13 @@ public final class IosFiles extends DocumentsProvider {
 
     private static final String FILES = "files", MOBILE = "mobile";
     // Root ids: DEVICE.KIND, as "phone.files"; document ids: ROOT:PATH, as "phone.files:Notes/a.txt".
-    private static final String LOCAL_STORAGE = "group.com.apple.FileProvider.LocalStorage";
-    private static final String METADATA = ".com.apple.mobile_container_manager.metadata.plist";
+    private static final Device[] IOS_DEVICES = iosDevices();
+
+    private static Device[] iosDevices() {
+        ArrayList<Device> out = new ArrayList<>();
+        for (Device d : Device.listed()) if (d.ios()) out.add(d);
+        return out.toArray(new Device[0]);
+    }
 
     private static final String[] ROOT_COLUMNS = {
             Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_ICON, Root.COLUMN_TITLE,
@@ -76,24 +80,7 @@ public final class IosFiles extends DocumentsProvider {
     }
 
     static File localStorage(Context c, Device d) {
-        File[] groups = new File(mobile(c, d), "Containers/Shared/AppGroup").listFiles();
-        if (groups == null) return null;
-        for (File g : groups) {
-            File storage = new File(g, "File Provider Storage");
-            if (!storage.isDirectory()) continue;
-            // The container manager's metadata names the group; a binary plist keeps the string whole.
-            File meta = new File(g, METADATA);
-            if (meta.length() <= 0 || meta.length() > 65536) continue;
-            byte[] bytes = new byte[(int) meta.length()];
-            try (FileInputStream in = new FileInputStream(meta)) {
-                int n = 0;
-                for (int r; n < bytes.length && (r = in.read(bytes, n, bytes.length - n)) > 0; ) n += r;
-            } catch (IOException e) {
-                continue;
-            }
-            if (new String(bytes, StandardCharsets.ISO_8859_1).contains(LOCAL_STORAGE)) return storage;
-        }
-        return null;
+        return d == null ? null : IosFileTree.localStorage(mobile(c, d));
     }
 
     private static String rootId(Device d, String kind) {
@@ -142,9 +129,17 @@ public final class IosFiles extends DocumentsProvider {
 
     /** What queryRoots would list now, to tell when it changes (SendToAndroid looks). */
     static String rootsState(Context c) {
+        return rootsState(c, null, null);
+    }
+
+    /** Same as rootsState(c), reusing an already-resolved localStorage for resolvedDevice. */
+    static String rootsState(Context c, Device resolvedDevice, File resolvedStorage) {
         StringBuilder b = new StringBuilder();
-        for (Device d : Device.listed())
-            if (d.ios() && d.installed(c)) b.append(d.name()).append(localStorage(c, d) != null ? "+" : "-");
+        for (Device d : IOS_DEVICES) {
+            if (!d.installed(c)) continue;
+            File storage = d == resolvedDevice ? resolvedStorage : localStorage(c, d);
+            b.append(d.name()).append(storage != null ? "+" : "-");
+        }
         return b.toString();
     }
 
@@ -167,8 +162,8 @@ public final class IosFiles extends DocumentsProvider {
     public Cursor queryRoots(String[] projection) {
         MatrixCursor c = new MatrixCursor(projection != null ? projection : ROOT_COLUMNS);
         Context ctx = getContext();
-        for (Device d : Device.listed()) {
-            if (!d.ios() || !d.installed(ctx)) continue;
+        for (Device d : IOS_DEVICES) {
+            if (!d.installed(ctx)) continue;
             File files = localStorage(ctx, d);
             if (files != null) addRoot(c, d, FILES, R.string.files_root_files, R.string.files_root_files_summary, files);
             addRoot(c, d, MOBILE, R.string.files_root_mobile, R.string.files_root_mobile_summary, mobile(ctx, d));
@@ -180,11 +175,12 @@ public final class IosFiles extends DocumentsProvider {
     private void addRoot(MatrixCursor c, Device d, String kind, int title, int summary, File dir) {
         if (!dir.isDirectory()) return;
         String id = rootId(d, kind);
+        Context text = AppLanguage.wrap(getContext());
         MatrixCursor.RowBuilder row = c.newRow();
         row.add(Root.COLUMN_ROOT_ID, id);
         row.add(Root.COLUMN_DOCUMENT_ID, id + ":");
-        row.add(Root.COLUMN_TITLE, d.words(getContext().getString(title)).toString());
-        row.add(Root.COLUMN_SUMMARY, d.words(getContext().getString(summary)).toString());
+        row.add(Root.COLUMN_TITLE, d.words(text.getString(title)).toString());
+        row.add(Root.COLUMN_SUMMARY, d.words(text.getString(summary)).toString());
         row.add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE | Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_IS_CHILD);
         row.add(Root.COLUMN_ICON, R.mipmap.ic_launcher);
         row.add(Root.COLUMN_AVAILABLE_BYTES, dir.getUsableSpace());
@@ -219,28 +215,36 @@ public final class IosFiles extends DocumentsProvider {
     private void addDocument(MatrixCursor c, String id, File f) {
         int flags = 0;
         boolean top = id.endsWith(":");
-        if (f.isDirectory()) {
+        boolean directory = f.isDirectory();
+        if (directory) {
             if (f.canWrite()) flags |= Document.FLAG_DIR_SUPPORTS_CREATE;
         } else if (f.canWrite()) {
             flags |= Document.FLAG_SUPPORTS_WRITE;
         }
-        if (mime(f).startsWith("image/")) flags |= Document.FLAG_SUPPORTS_THUMBNAIL;
-        if (!top && f.getParentFile() != null && f.getParentFile().canWrite())
+        String type = mime(f, directory);
+        if (type.startsWith("image/")) flags |= Document.FLAG_SUPPORTS_THUMBNAIL;
+        File parent = top ? null : f.getParentFile();
+        if (parent != null && parent.canWrite())
             flags |= Document.FLAG_SUPPORTS_DELETE | Document.FLAG_SUPPORTS_RENAME;
         MatrixCursor.RowBuilder row = c.newRow();
         row.add(Document.COLUMN_DOCUMENT_ID, id);
-        String root = root(id);
-        Device d = top ? device(root) : null;
-        row.add(Document.COLUMN_DISPLAY_NAME, top ? (d != null ? d : Device.PHONE).words(getContext().getString(
-                root.endsWith("." + FILES) ? R.string.files_root_files : R.string.files_root_mobile)).toString() : f.getName());
-        row.add(Document.COLUMN_MIME_TYPE, mime(f));
-        row.add(Document.COLUMN_SIZE, f.isDirectory() ? null : f.length());
+        String name = f.getName();
+        if (top) {
+            String root = root(id);
+            Device d = device(root);
+            Context text = AppLanguage.wrap(getContext());
+            name = (d != null ? d : Device.PHONE).words(text.getString(
+                    root.endsWith("." + FILES) ? R.string.files_root_files : R.string.files_root_mobile)).toString();
+        }
+        row.add(Document.COLUMN_DISPLAY_NAME, name);
+        row.add(Document.COLUMN_MIME_TYPE, type);
+        row.add(Document.COLUMN_SIZE, directory ? null : f.length());
         row.add(Document.COLUMN_LAST_MODIFIED, f.lastModified());
         row.add(Document.COLUMN_FLAGS, flags);
     }
 
-    private static String mime(File f) {
-        if (f.isDirectory()) return Document.MIME_TYPE_DIR;
+    private static String mime(File f, boolean directory) {
+        if (directory) return Document.MIME_TYPE_DIR;
         String name = f.getName();
         int dot = name.lastIndexOf('.');
         if (dot > 0) {
@@ -252,7 +256,8 @@ public final class IosFiles extends DocumentsProvider {
 
     @Override
     public String getDocumentType(String id) throws FileNotFoundException {
-        return mime(file(id));
+        File f = file(id);
+        return mime(f, f.isDirectory());
     }
 
     @Override

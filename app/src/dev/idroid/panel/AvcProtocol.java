@@ -57,19 +57,35 @@ final class AvcProtocol {
         }
     }
 
+    // Only a full-range Main 10 stream needs the two 1024-entry tables.
+    private static final class P010 {
+        static final short[] Y = levels(876), UV = levels(896);
+
+        private static short[] levels(int span) {
+            short[] table = new short[1024];
+            for (int i = 0; i < table.length; i++)
+                table[i] = (short) ((64 + (i * span + 511) / 1023) << 6);
+            return table;
+        }
+
+        // P010 and x420 use the high ten bits of each little-endian word.
+        static void convert(byte[] data, int start, int end, short[] table) {
+            for (int i = start; i < end; i += 2) {
+                int sample = ((data[i] & 255) >> 6) | ((data[i + 1] & 255) << 2);
+                short word = table[sample];
+                data[i] = (byte) word;
+                data[i + 1] = (byte) (word >> 8);
+            }
+        }
+    }
+
     // The guest publishes 420v or x420. Only rescale explicitly full-range decoder output.
     void toVideoRange(byte[] nv12, boolean fullRange) {
         if (!fullRange) return;
         int chroma = width * height;
         if (tenBit) {
-            // P010 and x420 both store the ten bits in the high bits of each little-endian word.
-            for (int i = 0; i < nv12.length; i += 2) {
-                int sample = ((nv12[i] & 255) >> 6) | ((nv12[i + 1] & 255) << 2);
-                int span = i < 2 * chroma ? 876 : 896;
-                int word = (64 + (sample * span + 511) / 1023) << 6;
-                nv12[i] = (byte) word;
-                nv12[i + 1] = (byte) (word >> 8);
-            }
+            P010.convert(nv12, 0, 2 * chroma, P010.Y);
+            P010.convert(nv12, 2 * chroma, nv12.length, P010.UV);
             return;
         }
         for (int i = 0; i < chroma; i++) nv12[i] = VIDEO_Y[nv12[i] & 255];
@@ -188,8 +204,42 @@ final class AvcProtocol {
             if (size < start + 3 || (data[start] & 0x81) != 0 ||
                     (data[start + 1] & 0xf8) != 0 || (data[start + 1] & 7) == 0)
                 throw new IOException("Bad HEVC NAL header");
+        } else {
+            size = stripTrailingNonVcl(data, size);
         }
         return size;
+    }
+
+    // Per ITU-T H.264 7.4.1.2.3, SEI (6), AUD (9), and filler (12) NALs after VCL slices
+    // start a new Annex B access unit. Some AVCC/MP4 streams append a trailing SEI after
+    // an IDR slice, which stalls Samsung Exynos s5p-mfc-dec on the first picture.
+    // Strip only trailing SEI/AUD/filler suffixes that follow the last VCL slice.
+    static int stripTrailingNonVcl(byte[] buf, int len) {
+        boolean seenVcl = false;
+        int trailingStart = -1;
+        int i = 0;
+        while (i + 3 < len) {
+            int sc = 0;
+            if (i + 4 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1)
+                sc = 4;
+            else if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)
+                sc = 3;
+            if (sc == 0) {
+                i++;
+                continue;
+            }
+            int type = buf[i + sc] & 31;
+            if (type >= 1 && type <= 5) {
+                seenVcl = true;
+                trailingStart = -1;
+            } else if (seenVcl && (type == 6 || type == 9 || type == 12)) {
+                if (trailingStart < 0) trailingStart = i;
+            } else {
+                trailingStart = -1;
+            }
+            i += sc + 1;
+        }
+        return trailingStart > 0 ? trailingStart : len;
     }
 
     // The decoder can return older frames while we wait for an input buffer. Register

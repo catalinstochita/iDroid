@@ -48,6 +48,12 @@ adb shell rm "$dir/test.jar" "$dir/order.mp4"
 adb shell rmdir "$dir"
 ```
 
+To test cropped AVC previews, repeat with `size=160x90`. On hardware
+that rejects 90 lines but accepts 96, the original selection fails
+with `No compatible hardware decoder`. The retry must still return a
+160x90 crop. Use the same `--ordered` check against the original MP4
+to catch any padding in the visible Y or UV plane.
+
 The control uses the default order. On the affected decoder it exits
 with a timeout at tag 1. The second run must return each picture with
 its own tag before any later input or end-of-stream signal. The probe keeps

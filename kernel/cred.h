@@ -28,4 +28,9 @@ enum Which : int { kSet, kSetEffective, kSetBoth };
 // then as it was.
 bool set_ids(Ids& ids, Which which, uint32_t a, uint32_t b, bool privileged);
 
+// A set-user-ID or set-group-ID image moves the effective id to the file's owner/group when
+// its bit is set. Darwin exec then copies the resulting effective id into the saved id; the
+// real id stays. Bits not set leave the effective id unchanged, but saved still follows it.
+void exec_setid(Ids& ids, uint32_t file_id, bool setid_bit);
+
 }  // namespace idroid::cred

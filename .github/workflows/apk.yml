@@ -353,12 +353,16 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write   # to start the Issues workflow's look at what the release fixed
     steps:
       - uses: actions/download-artifact@v8
         with:
           pattern: iDroid-*   # the APK's, not ios's parts
           path: out
           merge-multiple: true
+      # A release this job publishes raises no release event (GitHub starts no workflow for
+      # what github.token does, except a dispatch), so it asks the Issues workflow itself. One
+      # a person published has raised that event already.
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -370,6 +374,8 @@ jobs:
           else
             gh release create "$TAG" out/*.apk --title "iDroid ${TAG#v}" --latest --generate-notes \
               --verify-tag
+            gh workflow run issues.yml --ref "${{ github.event.repository.default_branch }}" -f release_tag="$TAG" \
+              || echo "::warning::could not start the Issues workflow for $TAG"
           fi
 
   # A build of main as the beta: the APK first, then the name that says its version, so the

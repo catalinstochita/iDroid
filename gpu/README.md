@@ -1,6 +1,6 @@
 # Hardware rendering
 
-The app uses CPU rendering on Android 10. The GPU host needs Android 11 or later.
+The GPU host needs Android 11 or later: on Android 10 there is CPU rendering alone, where chosen.
 On Android 11 the display link assigns each live buffer an ID until the reader removes it.
 On Android 12 and later it uses the platform buffer IDs.
 
@@ -34,7 +34,7 @@ same thing as adb's shell user, for development.
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the upstream sources, each against one commit, a series of patches for each, one change a patch: `reims-vgpu/` (the library's Android port, its Android window, the bundle's iOS changes), `metal2vulkan/` (driver workarounds, the floor's optional features, the XR10 blends), and `mesa/` (Android gralloc modifier import for Turnip). `reims-vgpu/prepare.sh` runs `android-as-linux.py`, the mechanical first step of the port, on the pinned commit before the series: the patches hold only what was written by hand ([The patches](#the-patches)) |
 | `gpu/sources.lock` | the upstream sources and the commit of each this tree is made against |
-| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
+| `gpu/host/` | `gpu-host`, `vulkan_shim.c` for `--driver` (Mesa's Turnip or PanVK through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md), [docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)) and `vulkan_adapt.c` for `--adapt` (Vulkan 1.1 and 1.2) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework; `watch/`: two constants of Metal that watchOS's does not export, for the watch's bundle (the same objects linked once more and marked as watchOS's, `build/gpu/bundle-watch`, which `build-apk.sh` packs as `assets/gpu-watch`) |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
@@ -74,7 +74,7 @@ Besides the device and build requirements ([README.md](../README.md),
   and omit `--gpu-not cameracaptured` from the development script's options. The
   preview graph needs Metal even when Camera.app draws on the CPU. If the service
   cannot use the GPU, ikernel omits the camera for that boot. A `no-gpu` file still
-  disables the host. The CPU window server needs standard-gamut snapshots and PNG
+  disables the host. The app starts this host only where CPU rendering was chosen (below). The CPU window server needs standard-gamut snapshots and PNG
   gallery resources. The Android app sets aside previous ATX scratch caches on upgrade.
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
@@ -95,21 +95,38 @@ the app, puts the bundle into the root, and boots iOS with the options
 outside the app's sandbox; the frames reach the app's window through the same relay,
 which here only connects.
 
-Where the device's own driver is below the floor and the package carries Turnip
-(`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
-hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
-is started again with `--driver` on the package's library directory, and Turnip draws:
-the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with, tried first at
-the next boot while the package and the system are the same (an update of either tries the
-device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
-bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
-with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
-built into it).
+Where the package carries a bundled Mesa driver (`scripts/build-gpu.sh driver`: Turnip for the
+Adreno 6xx and 7xx or PanVK for ARM Mali's kbase, with libadrenotools' hooks and
+`libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), Settings offers
+**GPU Driver**: Auto, a bundled driver, or the system driver. On a first boot or after the
+package or system changes, Auto tries the device's own driver first; a usable system driver
+keeps drawing, and a bundled driver is the fallback. A chosen bundled driver is tried first.
+Turnip is preferred on the SoCs that need it (the Adreno 740's case,
+[docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)), and in Auto PanVK is
+considered only on Mali's kbase
+([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)). The host is started with `--driver`
+on the package's library directory. `files/gpu-driver` keeps which driver the last host took
+a device with (and an optional third line, `adapt` or `small`, when the winning attempt used
+a reduced mode after a capability refusal), tried first at the next boot while the package
+and the system are the same (an update of either tries the device's own driver at the normal
+floor first again). The
+`driver` part needs Meson, Python's mako, packaging and pyyaml, flex, bison, glslangValidator
+and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere, with
+`TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
+built into it). `PANVK=FILE` takes a PanVK `libvulkan_panfrost.so` with `PANVK_NOTICES=FILE`
+([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
 
 Where the host does not start (no GPU the library takes, a package built without
-`build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the
-app's `files` directory does the same on purpose. The host's log is `files/gpu-host.log`.
+`build/gpu`), the device is not supported: the setup guide stops at its GPU step, and a
+system installed by an earlier version is not booted but opens the guide there. Drawn on the
+CPU iOS is slow, and where a device got that without asking, it read as a bug of iDroid's.
+The GPU step offers CPU rendering to who asks for it, behind a dialog that says what to
+expect and can be confirmed only after a few seconds; Settings turns it off again. With it
+the app boots iOS on the CPU as before and keeps the host that serves the wallpapers and the
+camera alone. An empty file `no-gpu` beside the guest's root leaves the host out on purpose.
+`scripts/boot-gpu.sh --sw` and the `shell` target do not go through the app and are not
+affected. Safe mode still draws on the CPU, on a device whose GPU can draw for iOS.
+The host's log is `files/gpu-host.log`.
 
 ```sh
 scripts/gpu-sources.sh && scripts/build-gpu.sh && scripts/build.sh && scripts/build-apk.sh
@@ -135,11 +152,15 @@ scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
 scripts/build-gpu.sh lib bundle host shim
 ```
 
-For a phone, setup and boot try each driver at the normal floor first. If none
-qualifies, the app retries the system driver with `M2V_SMALL_FLOOR=1` and
-`gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
-The CPU compositor needs the same standard-gamut PNG snapshots in this mode
-as in services-only mode.
+For a phone or iPad, setup and boot try each driver at the normal floor first (unless
+`files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
+and system build). If none qualifies, the app next tries the system driver with
+`M2V_SMALL_FLOOR=1` and no `--adapt`: native Vulkan 1.3+ drivers that only lack
+`shaderOutputLayer` or 1024-thread compute workgroups (such as ARM Mali-G57/G68) qualify
+for full GPU composition (capped at 60 Hz), while Vulkan 1.1/1.2 drivers fail the version
+check and fall through to `M2V_SMALL_FLOOR=1` with `gpu-host --adapt`, which keeps
+`backboardd` on the CPU (`--gpu-not backboardd`). The CPU compositor needs the same
+standard-gamut PNG snapshots in adapted mode as in services-only mode.
 
 On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
 metal2vulkan through extensions or equivalent older commands. Device creation
@@ -169,8 +190,97 @@ system's frames when it is opened after the boot and has no firmware of its own
 none of this: the tests and the measurements below take the app's (`IDROID_TARGET=app`).
 
 What the boot switches off, and why, is in `scripts/boot-gpu.sh`: Core Animation's
-precompiled pipelines, compressed images and compute blurs (it blurs with render passes),
-the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
+precompiled pipelines, compressed images and compute blurs and variable blurs (it blurs with
+render passes), the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
+
+## Display timing
+
+Pass `HOST_FLAGS=--trace-frames` to a development boot to log each host display
+request, including timeouts and refused pictures. It is independent of `-v` and
+`--trace`: it adds no command-buffer scan. With the switch off there are no extra
+clock reads, trace allocations or log writes. Use short diagnostic windows and
+measure animation performance again with the switch off.
+
+Each `frame:` line names the request (`swap` or `present`), IOSurface ID, `swap_ns`
+(the kernel's SwapEnd timestamp), wait/release event names and values, and the
+control-ring present `seq`. Reused surface IDs do not identify a frame; use
+`swap_ns` and `seq`. `state` is `drawn`, `refused`, `pending` after a timeout, or
+`none` when no copy was attempted (including a wait that failed). An individual present
+reports wait and release as 0:0. `result` is `gpulink::SwapResult` for a swap,
+or the IOReturn status for an individual present.
+
+Clearing the display: an individual present of surface 0 hides the app's layer and
+clears what was shown, recording the present mutex and the posted present 0
+(`state=none`, result 0, nonzero `seq` when something was shown). A swap or present
+whose display shows nothing falls back to the same clear and records the lock plus
+the posted present 0 (nonzero `seq`) or, when nothing was shown, no post (`seq` 0).
+Its `result` is the request's own status: an individual present reports
+kIOReturnUnsupported (0xe00002c7), and a combined swap reports SwapResult::Panel (0x2,
+the host declined the picture); only a successful release reports 0x5. A clear has no
+copy wait, so its Notified stamp is 0.
+
+The seven `ns` values use CLOCK_MONOTONIC, in this order:
+
+1. Request handling started, after validation and placement for its thread.
+2. Producer event wait returned (immediate for an individual present).
+3. The present mutex was acquired (for a clear, inside `present_none`).
+4. The present was posted to the control ring (for a clear, present 0).
+5. The copy wait returned and its state was observed, holding the mutex again.
+6. Present returned, including frame hints and periodic thread placement.
+7. Request handling finished, including the combined swap's release. The -v swap
+   end time and this stamp are both read before either log line is written, so
+   formatting the -v summary is not part of the release interval.
+
+Zero marks a stage that was never reached. Subtract adjacent nonzero stamps for
+producer wait, prechecks/lock contention, post work, window-copy wait, present
+cleanup/hints, and release work. The copy interval includes scheduling and mutex
+reacquisition; it is not GPU execution time or physical panel presentation. The
+gap from `swap_ns` to the first stamp includes the kernel display queue and IPC.
+`--log frames` retains its existing aggregate and `a+b` format. Pair with the
+command-buffer trace or runtime pass sampling when investigating rendering
+before SwapEnd; this display ledger does not measure walk/begin CPU work.
+
+### Capturing on a device
+
+Keep the diagnostic window short, then remove the option so the next host boot
+is back to its defaults. For the app (its `files/` directory):
+
+```sh
+adb shell -T "run-as dev.idroid.panel sh" <<'EOF'
+set -e
+if [ -e files/gpu-host.args.before ]; then
+  echo 'files/gpu-host.args.before already exists; restore it first' >&2
+  exit 1
+fi
+if [ -e files/gpu-host.args ]; then cp files/gpu-host.args files/gpu-host.args.before; fi
+if [ -s files/gpu-host.args ] && [ -n "$(tr -d '\n' < files/gpu-host.args)" ] && [ "$(tail -c 1 files/gpu-host.args)" != "" ]; then
+  printf '\n' >> files/gpu-host.args
+fi
+printf '%s\n' --trace-frames -v >> files/gpu-host.args
+EOF
+# Restart the app so its host takes the new arguments, then:
+#  - animation: swipe or open/close an app so swaps run;
+#  - blanking or backgrounding: the app hides its display; the requests record
+#    state=none (an explicit clear is surface 0 with result 0; a hidden-display
+#    fallback reports IOReturn 0xe00002c7 for an individual present, or swap 0x2).
+adb shell run-as dev.idroid.panel cat files/gpu-host.log > gpu-host-trace.log
+adb shell "run-as dev.idroid.panel sh -c 'if [ -e files/gpu-host.args.before ]; then mv files/gpu-host.args.before files/gpu-host.args; else rm -f files/gpu-host.args; fi'"
+```
+
+For a development boot, use `HOST_FLAGS='--trace-frames -v' scripts/boot-gpu.sh`
+and collect `/data/local/tmp/idroid-gpu/host.log` instead. The app's host log is
+`files/gpu-host.log`; `-v` is optional and only adds the existing summaries.
+
+Animation produces `op=swap ... state=drawn result=0x5` lines (and individual
+pictures `op=present ... state=drawn result=0`). An explicit clear produces
+`op=present surface=0 ... state=none result=0` with nonzero Locked and Posted
+stamps, whose `seq` names the present 0 posted to the control ring. A swap or
+present whose display shows nothing appears as `state=none`, with `result` 0x2
+for a swap or 0xe00002c7 for an individual present, and `seq` 0 when nothing was
+shown. After removing
+`files/gpu-host.args` and restarting (or booting with `HOST_FLAGS=-v`), the same
+actions produce no `frame:` lines: `grep -c 'frame: ' gpu-host-trace.log` is 0
+while the host's ordinary lines remain.
 
 ## Tests
 
@@ -196,13 +306,19 @@ the colour it draws into (`[[color(n)]]`), checked pixel by pixel against what M
 leaves. Its arguments shape the pass after the one Core Animation composites in:
 
 ```sh
-# metalfetch [WIDTH HEIGHT [FORMAT [CELLS [ROUNDS [HEAP [THREE [SURFACE [SHORT [OVERLAP [PLAIN [MIXED [NOSEED [BLEND [READ0 [TILES [DRAWS]]]]]]]]]]]]]]]]
+# metalfetch [WIDTH HEIGHT [FORMAT [CELLS [ROUNDS [HEAP [THREE [SURFACE [SHORT [OVERLAP [PLAIN [MIXED [NOSEED [BLEND [READ0 [TILES [DRAWS [ROUNDED [SMALL]]]]]]]]]]]]]]]]]]
 scripts/test-gpu.sh /usr/local/bin/metalfetch 512 512 115 4 2                                  # the plain shape
 scripts/test-gpu.sh /usr/local/bin/metalfetch 1170 2532 80 10 2 0 1 1                          # three attachments, over a surface
 scripts/test-gpu.sh /usr/local/bin/metalfetch 256 256 80 4 4 0 1 1 0 0 1 0 1                   # NOSEED: unloaded scratch reads
 scripts/test-gpu.sh /usr/local/bin/metalfetch 256 256 80 4 3 0 1 1 0 0 1 0 1 0 1 4             # READ0 + TILES: overlapping primitives
 scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 2 0 1 1 0 0 1 0 1 0 1 0 30        # DRAWS: long pass over colour 0
+scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 8 0 1 1 0 0 0 0 1 0 1 0 1 0 1   # SMALL: load colour 0 under a tight scissor
 ```
+
+`SMALL` draws into 1/8 of each cell on both axes. With `READ0` and `NOSEED`, the first
+round clears the stored output and subsequent rounds load it, with no full-frame seed draw.
+Check every pixel, including those outside the scissor. For GPU timings compare the
+`Load+Store` rounds with `HOST_FLAGS='-v --env M2V_TRACE_PASSES=1'`.
 
 `THREE` gives the pass three colour attachments as Core Animation's have (the stored one,
 then `RGBA16Float` and `R32Float` neither loaded nor stored), `SURFACE` renders into an
@@ -264,6 +380,19 @@ Things that make the numbers lie: a system just booted (busy for minutes); a war
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
 at night, and 60 Hz whenever the screen is not being touched through Android's input).
 
+For a root-free run with the app's own GPU host, open the first Home Screen page
+in portrait. Run `gpu/perf/app-drag.sh` to drag toward the next page or
+`gpu/perf/app-drag.sh widgets` to drag toward Today View. Return to the first
+page before each run. The script checks focus before each swipe and drags six
+times each way. It skips the first display interval, which can include idle time,
+then reports frames delivered to the app divided by elapsed sample time.
+Where SurfaceFlinger reports presentation timestamps, the script also prints
+the rate and median and 95th-percentile frame gaps from the end of the run (up
+to 127 gaps). These are the frames Android presented on the panel layer.
+The compositor's render passes per posted command buffer, GPU time per
+completed buffer, and mean swap wait and copy times come from separate log
+intervals that can overlap the start and end of the run.
+
 Without root, `gpu-host`'s log counts the frames the window sent to the app's layer each second
 (`the display: N frames to the app`), and `adb shell input swipe` drags
 ([docs/gpu/powervr.md](../docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
@@ -289,6 +418,11 @@ Metal load and store, then initial Vulkan load and store numbers. For example
 (slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
 render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
 and reports truncation. Leave the variable unset for frame-rate comparisons.
+
+For a device loss, use `--trace-pipelines` to log the guest pipeline IDs and their
+shader names at creation. Match a pipeline state ID in the driver's outstanding work
+to a `pipeline 0x…` line from the same run. This works even if the command buffer
+never completes. It does not trace draws or identify which instruction faulted.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of
 every pipeline the pass sets, with `*N` for the draws made with it, the scissors, the
@@ -328,8 +462,10 @@ one per line, which replaces the host's `-v` for that boot.
 
 ## Things to know
 
-- The frames go to the app's layer only while the app is in front; otherwise they fall
-  back to the panel link (copied). `adb install` ends the app and moves the
+- The frames go to the app's layer only while the app is in front; while the app is
+  connected in the background, presents are paced to about 2 per second and the panel
+  link gets those copied pictures (with no app connected they fall back to the panel link
+  at full rate). `adb install` ends the app and moves the
   package, and with it the relay; the host starts the relay anew from where the package
   is then, so opening the app again is enough.
 - With frames on the display link, a panel link client's `shot` gets a picture only once
@@ -364,16 +500,19 @@ the copy-form reference from about 73,662 differing pixels to zero.
   one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
   that also affects `VK_KHR_dynamic_rendering_local_read`.
 
-An uninterrupted colour pass with a stored or resolved output can omit the final
-write-back of cleared `Memoryless` colours whose Metal store is `DontCare` or
-`MultisampleResolve` (keeping the resolve attachment's store). In the render pass object
-path, the first drawing subpass can record into a secondary command buffer. This lets
-the primary choose compatible stores after the draws. A barrier or copy that interrupts
-rendering forces the original stores before the next load. The initial zero clear,
-subpass ordering and load-to-read dependency stay in place. Late stores, queries, depth
-or stencil, additional planes, stand-in or copy-out resolves,
-`StoreAndMultisampleResolve` and layered rendering keep their stores. The dynamic
-rendering path is unchanged.
+An uninterrupted pass with a stored or resolved output can omit the final
+write-back of cleared or `DontCare`-loaded `Memoryless` colour, depth, and
+stencil attachments whose Metal store is `DontCare` or `MultisampleResolve`
+(keeping the resolve attachment's store). On both the render pass object path
+and dynamic rendering (`VK_EXT_attachment_feedback_loop_layout`), the first
+drawing subpass records into a secondary command buffer (inheriting the render
+pass or `VkCommandBufferInheritanceRenderingInfo`). This lets the primary choose
+compatible store ops (`VK_ATTACHMENT_STORE_OP_DONT_CARE` on uninterrupted end,
+or `VK_ATTACHMENT_STORE_OP_STORE` on interruption) after the draws. A barrier,
+feedback layout move, or copy that interrupts rendering flushes with the
+original stores before the next load. The initial zero clear, subpass ordering
+and load-to-read dependency stay in place. Late colour, depth, or stencil store action changes, queries, additional planes, stand-in or copy-out resolves,
+`StoreAndMultisampleResolve` and layered rendering keep their stores. Pass traces mark omitted stores as `~<colour_hex>` with an optional `:d` / `:s` / `:ds` suffix for discarded depth/stencil.
 
 For ARM Mali drivers that report `VK_EXT_robustness2::nullDescriptor` (tested on
 Mali-G715 `v1.r54p3` / Pixel 9a and Mali-G2 Ultra NX `v1.r56p0` / MT6995),
@@ -393,6 +532,44 @@ can read through an address outside its bindings declares the block with
 and also invalidates the block on completion. Declaring a heap alone costs no cache
 maintenance. Bound buffers and textures still name their own ranges.
 
+For coherence diagnostics, enable the library's timeline with
+`gpu-host --env REIMS_VGPU_TRACE=/absolute/writable/path` alongside the host's
+other arguments. It writes `rtmetrics` at commits and completions, at most once
+every 50 ms. The host's `--trace` flag enables its command-buffer log; it does not
+enable this library timeline. Each `rtmetrics` event appends seven cumulative
+values after its original 18 values: flush nanoseconds, invalidate
+nanoseconds, flush calls, flushed bytes, invalidate calls, invalidated bytes and
+failed calls. The counts line also exports `rt-shared-flush-ns` and
+`rt-shared-invalidate-ns`. Difference samples from the same runtime device to measure
+an interval. The times are wall-clock durations inside the Vulkan calls, including
+driver waits; they do not measure CPU work or locks around the calls.
+These two count exports are enabled in ordinary builds: each reims metrics fold
+processes two more cumulative values and adds their positive rises to the counts.
+They reuse runtime timings already collected and add no clock reads or Vulkan
+calls. With the library timeline enabled, each `rtmetrics` event also serializes
+the seven extra values.
+
+A diagnostic library built with `--features reims-vgpu-vulkan/coherence-trace` also
+writes `m2v-coherence` stderr records before and after each settle. `at_ns` uses
+the runtime host clock; `id` pairs that settle's records across threads and `point`
+names its site. `raw_ranges/raw_bytes` describe source declarations, including repetitions;
+`atom_ranges/atom_bytes` describe them after non-coherent atom alignment; and
+`union_ranges/union_bytes` describe the mapped ranges submitted to Vulkan. The
+after record includes `flush_ns/invalidate_ns` and per-call failure flags. Empty
+settles report zeros. Provenance survives intermediate unions and duplicate
+elimination. With this feature off, the runtime carries no provenance fields or
+extra range traversal; this does not remove the two ordinary reims count exports.
+The diagnostic feature adds storage and synchronous log I/O, so use it to inspect
+range amplification and overlap, then measure performance with it off.
+
+The detailed records cover settles only. Flush-only calls before submissions,
+staging uploads and zero-source initialization contribute to the cumulative
+metrics without a matching detailed record. The device-wide metrics include
+runtime-owned Shared-pool allocations as well as imported memory. On Adreno 830,
+nonzero coherence calls may therefore come from a cached non-coherent Shared
+pool even when direct non-coherent imports are unavailable. Check the selected
+memory properties and per-point counters before attributing that cost to imports.
+
 `logicOp` and `dualSrcBlend` are optional too in iDroid's metal2vulkan profile. A driver
 without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
 the rest of it: the translator still takes `Copy` and `NoOp` without a logic operation, and
@@ -404,17 +581,27 @@ See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-read
 the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
-On devices without rasterization ordering, eligible single-sample triangle-list
-draws that use `[[color(n)]]`, or whose extended-range blend is computed in the
-shader, restart the render pass once before the first triangle. An in-pass barrier
-lets in-place reads see earlier triangles' writes.
+On devices without rasterization ordering, eligible single-sample draws that use
+`[[color(n)]]`, or whose extended-range blend is computed in the shader, restart
+the render pass once, then draw one instance at a time and, in a triangle list,
+one triangle at a time. An in-pass barrier lets in-place reads see earlier
+instances' and triangles' writes. Core Animation clears, fills and blits a path's
+coverage with instanced strips that read it in place: drawn whole, their instances
+race, and the magnifying glass of a Liquid Glass search field vanishes from whole
+frames.
 The restart is left out where the draw before, in the same rendering instance,
 was itself such a split draw: the in-pass barrier orders it as it orders the
-split's own triangles. On an Adreno 750 this removed 40 to 50% of the restarts
-Core Animation's material layers cause; the `reims-vgpu: passes over` line in the
-GPU host's log counts them.
-The workaround skips draws with visibility results and
-non-indexed draws whose vertex shader reads draw bases.
+split's own instances and triangles. On an Adreno 750 this removed 40 to 50% of
+the restarts Core Animation's material layers cause; the `reims-vgpu: passes over`
+line in the GPU host's log counts them.
+An eligible draw with nothing to split, such as a strip of one instance, restarts
+only after an ordinary draw in the same rendering instance: on the Adreno 750 the
+in-pass barrier alone does not always show it what that draw wrote.
+Draws with visibility results are excluded from both splitting and this restart
+workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
+but it can still restart the render pass after an ordinary draw if it meets the
+conditions above. Instances stay together where the vertex shader reads draw
+bases or a vertex buffer steps by other than one instance.
 
 ## Two-plane textures and buffer copies
 
@@ -476,8 +663,9 @@ watch event semaphores or the device cannot export a fence for that submission.
   an Adreno shader compiler crash, and shaders that read the attachment they draw into;
   RenderBox has not yet been re-tested with the in-place read fixes above).
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
-  threadgroup memory and barriers). Its blurs are switched to render passes for that; the
-  backdrop's capture and the variable blur still run as kernels.
+  threadgroup memory and barriers). Its blurs, and its variable blurs' base-mip copy and
+  downsample, are switched to render passes for that (on a Mali-G715 one variable-blur kernel
+  pass took 9 to 16 ms); the backdrop's capture still runs as a kernel.
   `tests/guest/metalblur.m` times one of the kernels by itself.
 - On Adreno 840, linear sampling of `YCBCR8_444_2P` at 3840 × 2160 can exceed the
   runtime test's tolerance of 1.5/2048 at a texel centre. At (31, 0), a standalone Vulkan

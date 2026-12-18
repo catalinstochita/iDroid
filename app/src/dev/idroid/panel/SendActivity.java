@@ -24,6 +24,11 @@ import java.util.ArrayList;
  */
 public final class SendActivity extends Activity {
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         // Recreated (the manifest keeps it through rotation and resizing; this is for the rest):

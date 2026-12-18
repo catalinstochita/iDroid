@@ -24,4 +24,7 @@
     <string name="net_skipped">未測試</string>
     <string name="net_http">已連線，伺服器返回非 2xx 狀態碼</string>
     <string name="net_tls">TLS 或證書錯誤</string>
+    <string name="net_context">VPN · %1$s\n私人 DNS · %2$s</string>
+    <string name="net_enabled">已開啟</string>
+    <string name="net_disabled">已關閉</string>
 </resources>

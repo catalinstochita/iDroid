@@ -562,6 +562,11 @@ var macCoreDaemons = map[string]bool{
 // so cutting them out hangs the pane ("SWIFT TASK CONTINUATION MISUSE: performSetup()
 // leaked its continuation"). Absent here they stay in the cache without RunAtLoad/
 // KeepAlive/LaunchEvents, and launchd spawns them on demand through MachServices.
+// Keep airportd on demand too. Even with only Ethernet, reopening Wi-Fi in System
+// Settings waits synchronously for CoreWLAN's isNetworkServiceEnabled reply.
+// Keep softwareupdated on demand as well. With only mobile.softwareupdated,
+// Safari repeatedly fails to connect to com.apple.softwareupdated and logs
+// each failed scan to install.log even while showing a static local page.
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
@@ -573,7 +578,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.osanalytics.osanalyticshelper":    true,
 	"com.apple.systemstats.daily":                true,
 	"com.apple.systemstats.analysis":             true,
-	"com.apple.softwareupdated":                  true,
 	"com.apple.mobileassetd":                     true,
 	"com.apple.wifid":                            true,
 	"com.apple.wifiFirmwareLoader":               true,
@@ -616,7 +620,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.postfix.master":                   true,
 	"com.apple.postfix.newaliases":               true,
 	"com.apple.findmymacd":                       true,
-	"com.apple.airportd":                         true,
 	"com.apple.biometrickitd":                    true,
 	"com.apple.fairplaydeviceidentityd":          true,
 	"com.apple.usbmuxd":                          true,
@@ -682,11 +685,21 @@ var macCoreAgents = map[string]bool{
 	"com.apple.CoreAuthentication.agent":                   true,
 	"com.apple.wallpaper":                                  true,
 	"com.apple.wallpaper.agent":                            true,
+	// WidgetKit's timeline daemon. Without it, desktop widgets have no entry to draw and
+	// stay blank white cards. Keep its original event triggers as well.
+	"com.apple.chronod": true,
 }
 
 // Cloud, Siri/AI, and hardware-only agents that consume gigabytes of RAM or
 // crash-loop in the guest even when poked on demand.
+// com.apple.chronod is deliberately absent: it is required by WidgetKit and lives in
+// macCoreAgents above.
 var macDisabledAgents = map[string]bool{
+	// On macOS 27.2.1, siriactionsd exits with status 1 during WFSandboxEnter
+	// before it can serve VoiceShortcuts. Publishing the on-demand endpoint
+	// makes launchd retry every 10 s and AppKit wait 3 s for Services on a
+	// Finder reveal. Keep this Mac-only until its sandbox is supported.
+	"com.apple.siriactionsd":                                 true,
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
 	"com.apple.Siri.agent":                                   true,
@@ -718,7 +731,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.AppSSOAgent":                                  true,
 	"com.apple.CoreLocationAgent":                            true,
 	"com.apple.AirPlayUIAgent":                               true,
-	"com.apple.chronod":                                      true,
 	"com.apple.rapportd":                                     true,
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
@@ -785,7 +797,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-5\n"
+const macLaunchdPruneVersion = "mac-10\n"
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -799,6 +811,9 @@ func applyMacLaunchdPruning(root string) error {
 	if err := disableMacBluetoothAudioPlugin(root); err != nil {
 		return err
 	}
+	if err := consolidateMacXPCInfoPlists(root); err != nil {
+		return err
+	}
 	if err := removeLegacyMacDesktopBackdrop(root); err != nil {
 		return err
 	}
@@ -807,6 +822,111 @@ func applyMacLaunchdPruning(root string) error {
 		return err
 	}
 	return os.Chmod(stampPath, 0o444)
+}
+
+// Per-client XPC services that accumulate 20+ concurrent copies under ikernel (consuming
+// >1.5 GiB RSS across CascadeSets and AudioToolbox) when kept at ServiceType=Application.
+// Switching them to User scopes them to one shared instance per session.
+var macConsolidatedXPCs = map[string]bool{
+	"com.apple.SetStoreUpdateService":    true,
+	"com.apple.audio.SandboxHelper":      true,
+	"com.apple.audio.ComponentTagHelper": true,
+	"com.apple.audio.InfoHelper":         true,
+}
+
+// x86-64-only XPC bundles shipped in the Universal macOS image that always fail with
+// ENOEXEC (errno 8) on arm64 hosts.
+var macDroppedX86XPCs = map[string]bool{
+	"com.apple.audio.CarbonComponentScanner.x86-64":                true,
+	"com.apple.audio.AUHostingService.x86-64":                      true,
+	"com.apple.automator.actionLoader.x86_64":                      true,
+	"com.apple.systempreferences.legacyLoader.x86_64":              true,
+	"com.apple.appkit.xpc.LegacyExternalColorPickerService.x86_64": true,
+}
+
+// consolidateMacXPCInfoPlists mirrors the ServiceType=User change onto the on-disk
+// Info.plists alongside the SystemLibraryTreeState cache update in launchd.plist.
+func consolidateMacXPCInfoPlists(root string) error {
+	relPaths := []string{
+		"System/Library/PrivateFrameworks/CascadeSets.framework/Versions/A/XPCServices/SetStoreUpdateService.xpc/Contents/Info.plist",
+		"System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.SandboxHelper.xpc/Contents/Info.plist",
+		"System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.ComponentTagHelper.xpc/Contents/Info.plist",
+		"System/Library/Frameworks/AudioToolbox.framework/XPCServices/com.apple.audio.InfoHelper.xpc/Contents/Info.plist",
+	}
+	for _, rel := range relPaths {
+		p := filepath.Join(root, rel)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(raw, &doc); err != nil {
+			continue
+		}
+		xpc, _ := doc["XPCService"].(map[string]any)
+		if xpc == nil {
+			continue
+		}
+		if cur, _ := xpc["ServiceType"].(string); cur == "User" {
+			continue
+		}
+		xpc["ServiceType"] = "User"
+		out, err := plist.Marshal(doc, plist.XMLFormat)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(p, out); err != nil {
+			return err
+		}
+		_ = os.Chmod(p, 0o444)
+	}
+	return nil
+}
+
+// pruneMacSystemLibraryTreeState updates the cached XPC service metadata inside launchd.plist's
+// SystemLibraryTreeState (which macOS 27 launchd reads in preference to on-disk Info.plists).
+func pruneMacSystemLibraryTreeState(doc map[string]any) {
+	tree, ok := doc["SystemLibraryTreeState"].(map[string]any)
+	if !ok {
+		return
+	}
+	for _, rawEntry := range tree {
+		entry, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		sbs, ok := entry["_serviceBundles"].([]any)
+		if !ok || len(sbs) == 0 {
+			continue
+		}
+		kept := sbs[:0]
+		changed := false
+		for _, rawSB := range sbs {
+			sb, ok := rawSB.(map[string]any)
+			if !ok {
+				kept = append(kept, rawSB)
+				continue
+			}
+			ip, _ := sb["_infoPlist"].(map[string]any)
+			bid, _ := ip["CFBundleIdentifier"].(string)
+			if macDroppedX86XPCs[bid] {
+				changed = true
+				continue
+			}
+			if macConsolidatedXPCs[bid] {
+				if xpc, _ := ip["XPCService"].(map[string]any); xpc != nil {
+					xpc["ServiceType"] = "User"
+				}
+			}
+			kept = append(kept, rawSB)
+		}
+		if changed {
+			entry["_serviceBundles"] = kept
+		}
+	}
 }
 
 // disableMacBluetoothAudioPlugin moves BTAudioHALPlugin.driver out of coreaudiod's
@@ -848,11 +968,44 @@ func refreshMacLaunchd(root string) error {
 	return applyMacLaunchdPruning(root)
 }
 
-// ensureMacDNSJob registers dev.idroid.dns in macOS's launchd cache and LaunchDaemons
-// directory when /usr/libexec/idroid-dns is installed, taking com.apple.dnssd.service
-// over from mDNSResponder (mirroring ownJobs on iOS). Removing the binary restores
-// mDNSResponder's service cleanly.
-func ensureMacDNSJob(root string) error {
+const macInputJobKey = "/System/Library/LaunchAgents/dev.idroid.mac-input.plist"
+const macInputProgram = "/usr/libexec/idroid-mac-input"
+
+// The input source belongs to the logged-in user. Keep the on-disk agent and
+// launchd's cached job in sync, including after re-pruning from .orig.
+func syncMacInputJob(path string, jobs map[string]any, installed bool) (bool, error) {
+	if !installed {
+		_, changed := jobs[macInputJobKey]
+		delete(jobs, macInputJobKey)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		return changed, nil
+	}
+	job := map[string]any{
+		"Label":                  "dev.idroid.mac-input",
+		"ProgramArguments":       []any{macInputProgram},
+		"LimitLoadToSessionType": "Aqua",
+		"RunAtLoad":              true,
+	}
+	b, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		return false, err
+	}
+	if prev, err := os.ReadFile(path); err != nil || !bytes.Equal(prev, b) {
+		if err := writeFileAtomicMode(path, b, 0o444); err != nil {
+			return false, err
+		}
+	}
+	changed := !reflect.DeepEqual(jobs[macInputJobKey], job)
+	jobs[macInputJobKey] = job
+	return changed, nil
+}
+
+// Register the Mac binaries installed by GuestFiles in one pass over launchd's
+// cache. dev.idroid.dns takes com.apple.dnssd.service over from mDNSResponder
+// while installed. The input agent is independent of the DNS service.
+func ensureMacGuestJobs(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
@@ -868,6 +1021,15 @@ func ensureMacDNSJob(root string) error {
 	if plistErr != nil && !os.IsNotExist(plistErr) {
 		return plistErr
 	}
+	inputPath := filepath.Join(root, macInputJobKey)
+	input, inputErr := os.Lstat(filepath.Join(root, macInputProgram))
+	if inputErr != nil && !os.IsNotExist(inputErr) {
+		return inputErr
+	}
+	_, agentErr := os.Lstat(inputPath)
+	if agentErr != nil && !os.IsNotExist(agentErr) {
+		return agentErr
+	}
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
@@ -876,9 +1038,9 @@ func ensureMacDNSJob(root string) error {
 		}
 		return err
 	}
-	// Fast path: when neither the binary nor its daemon plist exists and launchd.plist
-	// does not reference dev.idroid.dns, leave launchd.plist untouched.
-	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+	// Older installations without either helper need no decoding or rewriting.
+	hasInput := inputErr == nil || agentErr == nil || bytes.Contains(raw, []byte(macInputJobKey))
+	if !hasInput && os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
 		return nil
 	}
 	var doc map[string]any
@@ -889,15 +1051,19 @@ func ensureMacDNSJob(root string) error {
 	if lds == nil {
 		return nil
 	}
-	mdns, _ := lds[mdnsJobKey].(map[string]any)
-	services, _ := mdns["MachServices"].(map[string]any)
-	if services == nil {
-		return nil
+	inputChanged := false
+	if hasInput {
+		inputChanged, err = syncMacInputJob(inputPath, lds, inputErr == nil && input.Mode().IsRegular())
+		if err != nil {
+			return err
+		}
 	}
 
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
 	changed := false
 	installed := false
-	if binErr == nil {
+	if services != nil && binErr == nil {
 		installed = true
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
@@ -912,16 +1078,17 @@ func ensureMacDNSJob(root string) error {
 			lds[dnsJobKey] = job
 			changed = true
 		}
-	} else {
+	} else if services != nil {
 		if lds[dnsJobKey] != nil || services[service] == nil || plistErr == nil {
 			delete(lds, dnsJobKey)
 			services[service] = true
 			changed = true
 		}
 	}
-	if !changed {
+	if !changed && !inputChanged {
 		return nil
 	}
+	pruneMacSystemLibraryTreeState(doc)
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return err
@@ -930,6 +1097,9 @@ func ensureMacDNSJob(root string) error {
 		return err
 	}
 	_ = os.Chmod(cachePath, 0o444)
+	if !changed {
+		return nil
+	}
 
 	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
 	if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
@@ -1049,6 +1219,7 @@ func pruneMacLaunchd(root string) error {
 			delete(job, "LaunchEvents")
 		}
 	}
+	pruneMacSystemLibraryTreeState(doc)
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return err
@@ -1219,11 +1390,17 @@ func removeLegacyMacDesktopBackdrop(root string) error {
 }
 
 const (
-	macDefaultUser      = "darwin"
-	macDefaultPassword  = "darwin"
-	macPasswordHint     = "Password: darwin"
-	macLoginHintStamp   = "System/Library/Caches/idroid/login-hint.version"
-	macLoginHintVersion = "1\n"
+	macDefaultUser       = "darwin"
+	macDefaultPassword   = "darwin"
+	macPasswordHint      = "Password: darwin"
+	macDarwinGUID        = "DAC00501-0000-4000-8000-000000000501"
+	macAdminGroupGUID    = "DAC00080-0000-4000-8000-000000000080"
+	macLoginHintStamp    = "System/Library/Caches/idroid/login-hint.version"
+	macLoginHintVersion  = "1\n"
+	macAdminGroupStamp   = "System/Library/Caches/idroid/admin-group.version"
+	macAdminGroupVersion = "1\n"
+	macSetuidStamp       = "System/Library/Caches/idroid/setuid-modes.version"
+	macSetuidVersion     = "1\n"
 )
 
 func plistInt(v any) (int, bool) {
@@ -1258,6 +1435,125 @@ func plistNonEmptyStringSlice(v any) bool {
 		}
 	}
 	return false
+}
+
+func plistStringSlice(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		return append([]string(nil), s...)
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// ensureMacAdminGroup makes the seeded local user an administrator (local group
+// admin, GID 80), preserving existing members, once per root. Local group plists
+// store member names under users and UUIDs under groupmembers; OpenDirectory
+// exposes those as GroupMembership and GroupMembers. The stock %admin sudoers rule
+// then gives darwin sudo with its login password.
+func ensureMacAdminGroup(root string) error {
+	stampPath := filepath.Join(root, macAdminGroupStamp)
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macAdminGroupVersion {
+		return nil
+	}
+
+	const rel = "private/var/db/dslocal/nodes/Default/groups/admin.plist"
+	path := filepath.Join(root, rel)
+	rec := map[string]any{}
+	raw, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		if _, err := plist.Unmarshal(raw, &rec); err != nil {
+			return fmt.Errorf("decode %s: %w", rel, err)
+		}
+		if rec == nil {
+			rec = map[string]any{}
+		}
+	case os.IsNotExist(err):
+		rec = map[string]any{
+			"name":                  []string{"admin"},
+			"realname":              []string{"Administrators"},
+			"gid":                   []string{"80"},
+			"passwd":                []string{"*"},
+			"generateduid":          []string{macAdminGroupGUID},
+			"record_daemon_version": []string{"10070000"},
+		}
+	default:
+		return fmt.Errorf("read %s: %w", rel, err)
+	}
+	add := func(key, value string) {
+		list := plistStringSlice(rec[key])
+		for _, existing := range list {
+			if existing == value {
+				rec[key] = list
+				return
+			}
+		}
+		rec[key] = append(list, value)
+	}
+	add("users", macDefaultUser)
+	add("groupmembers", macDarwinGUID)
+	b, err := plist.Marshal(rec, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := writeFileAtomicMode(path, b, 0o644); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stampPath, []byte(macAdminGroupVersion))
+}
+
+// ensureMacSetuidModes restores set-id bits that older fwprep extraction and system
+// sealing dropped. Local group membership alone is not enough for sudo: /usr/bin/sudo
+// must be setuid root, and ikernel emulates that exec transition.
+func ensureMacSetuidModes(root string) error {
+	stampPath := filepath.Join(root, macSetuidStamp)
+	if b, err := os.ReadFile(stampPath); err == nil && string(b) == macSetuidVersion {
+		return nil
+	}
+	type repair struct {
+		rel  string
+		mode os.FileMode
+	}
+	repairs := []repair{
+		{"usr/bin/sudo", os.ModeSetuid | 0o511},
+	}
+	for _, r := range repairs {
+		path := filepath.Join(root, r.rel)
+		if _, err := os.Stat(path); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if err := os.Chmod(path, r.mode); err != nil {
+			return fmt.Errorf("chmod %s: %w", r.rel, err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(stampPath), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stampPath, []byte(macSetuidVersion))
+}
+
+func refreshMacSetuidModes(root string) error {
+	if !isMac(root) {
+		return nil
+	}
+	return ensureMacSetuidModes(root)
 }
 
 // macUserMatchesPassword reports whether an OpenDirectory local user plist's
@@ -1687,8 +1983,11 @@ func sealMacSystemFiles(root string) error {
 			}
 			if d.Type().IsRegular() {
 				if info, ierr := d.Info(); ierr == nil {
-					if m := info.Mode().Perm(); m&0o222 != 0 {
-						_ = os.Chmod(p, m&^0o222)
+					full := info.Mode()
+					if perm := full.Perm(); perm&0o222 != 0 {
+						sealed := perm &^ os.FileMode(0o222)
+						sealed |= full & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+						_ = os.Chmod(p, sealed)
 					}
 				}
 			}
@@ -1872,7 +2171,7 @@ func prepareMacOSData(root string) error {
 		"shell":                 []string{"/bin/zsh"},
 		"passwd":                []string{"********"},
 		"hint":                  []string{macPasswordHint},
-		"generateduid":          []string{"DAC00501-0000-4000-8000-000000000501"},
+		"generateduid":          []string{macDarwinGUID},
 		"record_daemon_version": []string{"10070000"},
 		"authentication_authority": []string{
 			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
@@ -1885,6 +2184,9 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 	_ = os.Chmod(darwinPlist, 0o600)
+	if err := ensureMacAdminGroup(root); err != nil {
+		return err
+	}
 	if err := applyMacLoginHint(root); err != nil {
 		return err
 	}
@@ -2116,6 +2418,9 @@ func repairMacOSData(root string) error {
 		_ = os.Chmod(filepath.Join(root, p), 0o644)
 	}
 	_ = os.Chmod(filepath.Join(root, "private/var/db/dslocal/nodes/Default/users/darwin.plist"), 0o600)
+	if err := ensureMacAdminGroup(root); err != nil {
+		return err
+	}
 	_ = os.Chmod(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"), 0o600)
 
 	_ = os.Remove(filepath.Join(root, "Library/LaunchDaemons/com.apple.postfixsetup.plist"))

@@ -15,6 +15,7 @@ bad() { printf 'FAIL %s\n' "$1"; fail=1; }
 
 cat >"$tmp/sample.log" <<'SAMPLE'
 ikernel: guest fault (/x/Foo pid 12): signal 11 code 1 pc 0x1234 lr 0x1000 sp 0x2000 fault 0x0
+ikernel: guest fault (/x/NullJump pid 13): signal 11 code 1 pc 0 lr 0x1000 sp 0x2000 fault 0
   libsystem_c.dylib's message: abort() called
 ikernel: abort_with_payload (pid 3 /x/bar) namespace 2 code 0x1: a reason
 ikernel: pid 9 (/x/baz, host 99) ended without notice: host signal 9
@@ -32,6 +33,7 @@ ikernel: cannot load /usr/lib/foo: errno 2
 ikernel: no IOKit registry at /x
 ikernel: fatal: something broke
 ikernel: panel link: gone
+ikernel: wifi link: no initial reading
 ikernel: os_fault_with_payload (pid 7): fault 1
 SAMPLE
 : >"$tmp/empty.log"
@@ -54,9 +56,11 @@ done
   ok "sample log: 7 display/GPU lines" || bad "sample log: display/GPU lines"
 [ "$(section_lines 'memory pressure (jetsam) and reboots' "$tmp/sample.out")" = 3 ] &&
   ok "sample log: 3 memory lines" || bad "sample log: memory lines"
-[ "$(section_lines 'firmware and links that did not come up' "$tmp/sample.out")" = 4 ] &&
-  ok "sample log: 4 firmware/link lines" || bad "sample log: firmware/link lines"
-grep -qF 'crashes 1  aborts 1  host SIGKILL reports 1  reported faults 1' "$tmp/sample.out" &&
+[ "$(section_lines 'firmware and links that did not come up' "$tmp/sample.out")" = 5 ] &&
+  ok "sample log: 5 firmware/link lines" || bad "sample log: firmware/link lines"
+grep -qF 'wifi link: no initial reading' "$tmp/sample.out" &&
+  ok "sample log: includes wifi link line" || bad "sample log: wifi link line"
+grep -qF 'crashes 2  aborts 1  host SIGKILL reports 1  reported faults 1' "$tmp/sample.out" &&
   ok "sample log: crash totals" || bad "sample log: crash totals"
 grep -qF 'CPU-only window server 1  jetsam 2  reboots 1' "$tmp/sample.out" &&
   ok "sample log: display/memory totals" || bad "sample log: display/memory totals"

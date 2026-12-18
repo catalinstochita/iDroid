@@ -46,9 +46,9 @@ emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's X
   shuts it down cleanly.
 - **Native speed.** iOS code runs directly on your phone's CPU with no instruction
   translation. After initial setup, iOS boots to the Home Screen in under a minute.
-- **Hardware-accelerated graphics (up to 120 FPS).** On supported GPUs, Metal runs on your
-  phone's GPU via Vulkan at up to your screen's refresh rate; otherwise iOS falls back to
-  CPU rendering.
+- **Hardware-accelerated graphics (up to 120 FPS).** Metal runs on your phone's GPU via
+  Vulkan at up to your screen's refresh rate. Devices without a supported GPU are not
+  supported; CPU rendering can be chosen there, and is slow.
 - **Full-screen touch, gestures, keys, and sound.** Displays edge-to-edge around camera
   cutouts, supports iOS edge swipes (Home, Control Center) and Android volume keys, and
   plays iOS audio through your speaker.
@@ -96,7 +96,7 @@ The in-app setup guide checks your device automatically. See
 | **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
 | **Memory** | 6 GB RAM for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available. |
 | **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Optional. Vulkan hardware rendering needs Android 11 or later and a supported GPU. Otherwise iOS draws on the CPU. |
+| **GPU** | Android 11 or later and a supported GPU ([KNOWN-ISSUES.md](KNOWN-ISSUES.md#gpu)). Other devices are not supported: iOS starts there only once you choose CPU rendering, which is slow. |
 | **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
 
 ## Getting started
@@ -105,7 +105,7 @@ The in-app setup guide checks your device automatically. See
    [Releases](https://github.com/tiann/iDroid/releases/latest), install it, and open it.
    Untested builds of the latest code, made at every change, are the
    [beta](https://github.com/tiann/iDroid/releases/tag/beta) pre-release; turn on
-   **Settings → Beta builds** to be offered them in the app.
+   **Settings → About and updates → Beta builds** to be offered them in the app.
 2. Follow the first-run setup guide:
    - **Check device:** checks processor, kernel, memory, storage, and GPU.
    - **Allow processes:** lifts Android's child-process ("phantom process") limit
@@ -141,9 +141,9 @@ components.
 
 ### Troubleshooting & bug reports
 
-Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. To share logs for a bug
-report, long-press iDroid's icon → **Settings** → **Share logs** right after the problem
-(before reopening the app, as each boot overwrites the log) and attach the ZIP to a
+Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. Right after the problem,
+before reopening the app (each boot overwrites the log), long-press iDroid's icon →
+**Settings** → **Feedback and diagnostics** → **Share logs**. Attach the ZIP to a
 [bug report](https://github.com/tiann/iDroid/issues/new/choose).
 
 ## Documentation

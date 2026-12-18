@@ -8,11 +8,13 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 
+#include "aks.h"
 #include "avc.h"
 #include "battery.h"
 #include "cpu_topo.h"
@@ -22,6 +24,7 @@
 #include "gpu.h"
 #include "hostlink.h"
 #include "identity.h"
+#include "isa_compat.h"
 #include "torch.h"
 #include "wifi.h"
 #include "commpage.h"
@@ -32,6 +35,7 @@
 #include "threads.h"
 #include "ipc.h"
 #include "iokit.h"
+#include "sandbox.h"
 #include "shm.h"
 #include "proc.h"
 #include "iokit.h"
@@ -50,8 +54,8 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
   exit(2);
@@ -98,6 +102,7 @@ int main(int argc, char** argv) {
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
+  bool sileo_enabled = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -133,6 +138,7 @@ int main(int argc, char** argv) {
       probe_add(addr, hits, reg, off, off2);
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--pacga-trap")) isa_compat::set_pacga_stubs(false);
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-socket") && i + 1 < argc) {
@@ -177,11 +183,18 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
+    else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
   if (!root || i >= argc) usage();
+  proc::g_sileo_enabled = sileo_enabled;
+  proc::g_tweaks_enabled = proc::g_tweaks_enabled && sileo_enabled;
+  if (sileo_enabled) {
+    envs[0] = "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
+  }
   envs[nenv] = nullptr;
   const char* program = argv[i];
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
@@ -208,6 +221,13 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+  // Load or persist the per-installation AppleKeyStore master key outside the canonical guest
+  // rootfs once before the first fork so every guest process shares the same key material.
+  // Keep aks.key alongside the Data volume when migrating an installation; legacy plaintext
+  // envelopes remain readable without authentication for pre-existing Data volumes.
+  if (!aks::init_master_key(path::root(), scratch)) {
+    logf("ikernel: cannot initialize AppleKeyStore master key beside %s (errno %d)", path::root(), errno);
+  }
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
@@ -264,26 +284,30 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  sandbox::init();
+  trap::init_status_lock();  // serialize file status flag updates across guest processes
+  hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
+  trap::init_boot_session_uuid();  // before the first fork: single boot-wide kern.bootsessionuuid
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes
   wifi::init();
-  if (wifi_socket) wifi::enable();
-  iokit::init();
-  if (battery_socket && hostlink::serve_battery(battery_socket)) {
-    battery::enable();
-    if (!battery::wait_for_report()) logf("ikernel: battery link: no initial reading");
-  }
-  if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
-    logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests
+  if (wifi_socket) wifi::enable();
+  // Start host link listeners before the rest of kernel setup so Android providers
+  // connect and send their initial reports while IOKit, IPC, GPU, and VM initialize.
+  const bool wait_battery = battery_socket && hostlink::serve_battery(battery_socket);
+  if (wait_battery) battery::enable();
+  const bool wait_wifi = wifi_socket && hostlink::serve_wifi(wifi_socket);
   if (torch_socket) hostlink::serve_torch(torch_socket);
+  iokit::init();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  proc::load_tweak_daemons();
   fileport::init();
   memobj::init();
   iosurface::init();
@@ -293,11 +317,18 @@ int main(int argc, char** argv) {
   // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
   if (first_pid == 1) gpu::write_corevideo_alignment();
   vm::reserve_all();
+  if (wait_battery || wait_wifi) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    if (wait_battery && !battery::wait_for_report_until(deadline))
+      logf("ikernel: battery link: no initial reading");
+    if (wait_wifi && !wifi::wait_for_report_until(deadline))
+      logf("ikernel: wifi link: no initial reading");
+  }
   install_signal_handlers();
   install_seccomp();
   char* gargv[64];
   int gargc = 0;
   for (int k = i; k < argc && gargc < 63; ++k) gargv[gargc++] = argv[k];
   gargv[gargc] = nullptr;
-  proc::exec_image(program, gargv, envs);
+  proc::exec_image(program, program, gargv, envs);
 }

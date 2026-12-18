@@ -82,6 +82,44 @@ int main() {
        {1000, 0, 0}, true, {1000, 1000, 1000}},
   };
   for (const Case& c : cases) run(c);
+
+  cred::Ids execUid{501, 502, 503};
+  cred::exec_setid(execUid, 0, true);
+  if (execUid.real != 501 || execUid.eff != 0 || execUid.saved != 0) {
+    printf("FAIL exec setuid image: got %u/%u/%u, want 501/0/0\n", execUid.real, execUid.eff,
+           execUid.saved);
+    ++failures;
+  } else {
+    printf("ok exec setuid image moves effective and saved ids\n");
+  }
+  cred::Ids ordinaryUid{501, 502, 503};
+  cred::exec_setid(ordinaryUid, 0, false);
+  if (ordinaryUid.real != 501 || ordinaryUid.eff != 502 || ordinaryUid.saved != 502) {
+    printf("FAIL ordinary exec saved uid: got %u/%u/%u, want 501/502/502\n", ordinaryUid.real,
+           ordinaryUid.eff, ordinaryUid.saved);
+    ++failures;
+  } else {
+    printf("ok ordinary exec refreshes saved uid from effective uid\n");
+  }
+  cred::Ids execGid{20, 21, 22};
+  cred::exec_setid(execGid, 80, true);
+  if (execGid.real != 20 || execGid.eff != 80 || execGid.saved != 80) {
+    printf("FAIL exec setgid image: got %u/%u/%u, want 20/80/80\n", execGid.real, execGid.eff,
+           execGid.saved);
+    ++failures;
+  } else {
+    printf("ok exec setgid image moves effective and saved gids\n");
+  }
+  cred::Ids ordinaryGid{20, 21, 22};
+  cred::exec_setid(ordinaryGid, 80, false);
+  if (ordinaryGid.real != 20 || ordinaryGid.eff != 21 || ordinaryGid.saved != 21) {
+    printf("FAIL ordinary exec saved gid: got %u/%u/%u, want 20/21/21\n", ordinaryGid.real,
+           ordinaryGid.eff, ordinaryGid.saved);
+    ++failures;
+  } else {
+    printf("ok ordinary exec refreshes saved gid from effective gid\n");
+  }
+
   if (failures) {
     printf("credtest: %d failed\n", failures);
     return 1;

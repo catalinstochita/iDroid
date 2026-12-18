@@ -91,6 +91,11 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
         return presentation != null && presentation.isShowing() && presentation.windowFocused;
     }
 
+    /** The external display currently presenting the panel, or null when using the phone screen. */
+    Display activeDisplay() {
+        return presentation != null && presentation.isShowing() ? presentation.getDisplay() : null;
+    }
+
     /** Returns the first usable non-default presentation display, or null if none. */
     static Display pickDisplay(Context c) {
         return pickDisplay(c, Display.DEFAULT_DISPLAY);
@@ -316,14 +321,14 @@ final class MacExternalDisplay implements DisplayManager.DisplayListener {
 
         @Override
         public boolean dispatchGenericMotionEvent(MotionEvent event) {
-            if (panel.handleMouseEvent(event, surfaceView.getWidth(), surfaceView.getHeight())) return true;
+            if (panel.handleMouseEvent(event, surfaceView.getWidth(), surfaceView.getHeight(), true)) return true;
             return super.dispatchGenericMotionEvent(event);
         }
 
         @Override
         public boolean dispatchTouchEvent(MotionEvent event) {
             if (PanelView.isMouseEvent(event)
-                    && panel.handleMouseEvent(event, surfaceView.getWidth(), surfaceView.getHeight())) {
+                    && panel.handleMouseEvent(event, surfaceView.getWidth(), surfaceView.getHeight(), true)) {
                 return true;
             }
             return super.dispatchTouchEvent(event);

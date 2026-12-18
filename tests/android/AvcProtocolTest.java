@@ -171,6 +171,75 @@ public final class AvcProtocolTest {
         if (!Arrays.equals(dst, expected)) throw new AssertionError("cropped interleaved P010");
     }
 
+    private static byte[] concat(byte[]... parts) {
+        int total = 0;
+        for (byte[] p : parts) total += p.length;
+        byte[] out = new byte[total];
+        int off = 0;
+        for (byte[] p : parts) {
+            System.arraycopy(p, 0, out, off, p.length);
+            off += p.length;
+        }
+        return out;
+    }
+
+    private static void trailingNonVcl() throws IOException {
+        byte[] sei = {0, 0, 0, 1, 0x06, 0x05, 0x04, 0x11, 0x22, 0x33, (byte) 0x80};
+        byte[] filler = {0, 0, 0, 1, 0x0c, (byte) 0xff, (byte) 0x80};
+        byte[] aud3 = {0, 0, 1, 0x09, 0x10};
+        byte[] sps = {0, 0, 0, 1, 0x67, 0x42};
+
+        // Leading SEI before IDR is legal per H.264 7.4.1.2.3 and must stay intact.
+        byte[] leadingSei = concat(sei, IDR);
+        // Trailing SEI after IDR (as seen in YouTube H.264 segments) must be stripped.
+        byte[] trailingSei = concat(IDR, sei);
+        // Multiple trailing non-VCL NALs (SEI + filler) and 3-byte start code AUD must be stripped.
+        byte[] trailingMulti = concat(IDR, sei, filler);
+        byte[] trailingAud3 = concat(IDR, aud3);
+        // Multi-slice AU with SEI between two VCL slices must stay intact.
+        byte[] midSei = concat(IDR, sei, IDR);
+        // Non-suffix trailing SPS after SEI must not be truncated.
+        byte[] trailingSps = concat(IDR, sei, sps);
+
+        ByteBuffer data = header();
+        sample(data, 1, leadingSei);
+        sample(data, 2, trailingSei);
+        sample(data, 3, trailingMulti);
+        sample(data, 4, trailingAud3);
+        sample(data, 5, midSei);
+        sample(data, 6, trailingSps);
+        AvcProtocol stream = open(data);
+
+        submit(stream, 1, leadingSei);
+        // For stripped samples, readSample() returns the truncated length and putSample() writes only the VCL prefix.
+        if (stream.readSample() != IDR.length) throw new AssertionError("strip trailing SEI");
+        ByteBuffer dst = ByteBuffer.allocate(IDR.length);
+        if (stream.putSample(dst) != 2000 || !Arrays.equals(dst.array(), IDR))
+            throw new AssertionError("trailing SEI payload");
+
+        if (stream.readSample() != IDR.length) throw new AssertionError("strip trailing SEI+filler");
+        dst = ByteBuffer.allocate(IDR.length);
+        if (stream.putSample(dst) != 3000 || !Arrays.equals(dst.array(), IDR))
+            throw new AssertionError("trailing SEI+filler payload");
+
+        if (stream.readSample() != IDR.length) throw new AssertionError("strip 3-byte trailing AUD");
+        dst = ByteBuffer.allocate(IDR.length);
+        if (stream.putSample(dst) != 4000 || !Arrays.equals(dst.array(), IDR))
+            throw new AssertionError("trailing AUD payload");
+
+        submit(stream, 5, midSei);
+        submit(stream, 6, trailingSps);
+
+        // HEVC suffix SEI (NAL type 40) after VCL is legal per H.265 and must remain untouched.
+        byte[] hevcIdr = hex("000000012601ab");
+        byte[] hevcSuffixSei = hex("00000001500180");
+        byte[] hevcSample = concat(hevcIdr, hevcSuffixSei);
+        ByteBuffer hdata = hevc(SPS8);
+        sample(hdata, 1, hevcSample);
+        AvcProtocol hstream = open(hdata);
+        submit(hstream, 1, hevcSample);
+    }
+
     public static void main(String[] args) throws IOException {
         // AVC is independent. Main alone cannot guarantee Main 10 before the SPS arrives.
         int[] masks = {0x80, 0x81, 0x80, 0x81, 0x80, 0x81, 0x82, 0x83};
@@ -181,6 +250,7 @@ public final class AvcProtocolTest {
         hevc();
         p010();
         croppedP010();
+        trailingNonVcl();
         ByteBuffer data = header();
         sample(data, 1, IDR);
         sample(data, 2, SLICE);

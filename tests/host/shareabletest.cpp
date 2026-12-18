@@ -277,6 +277,13 @@ int main() {
       if (mp != MAP_FAILED) munmap(mp, vm::kPage);
     }
     if (page) {
+      // A fixed address need only clear the masked bits. A sparse high bit
+      // need not imply a power-of-two alignment larger than the guest range.
+      uint64_t fixed = page;
+      check(vm::map_anon(&fixed, vm::kPage, 1ull << 36, 0, PROT_READ | PROT_WRITE) == 0 && fixed == page,
+            "fixed map accepts a sparse high mask independent of allocator alignment");
+      check(vm::map_anon(&fixed, vm::kPage, page & -page, 0x4000, PROT_READ | PROT_WRITE) == 1,
+            "fixed overwrite rejects an address with a masked bit set");
       check(vm::protect(page + 4, 0, PROT_NONE) == 0,
             "zero-size protect at unaligned address is a no-op");
       auto* p = reinterpret_cast<volatile uint8_t*>(page);
@@ -295,6 +302,17 @@ int main() {
     } else {
       check(false, "reserve test guest page for zero-size protect/deallocate");
     }
+
+    // Verify XNU heap-tag classification (tags 1 and 11 stay in the default range)
+    // and default-range wrap into [kGuestLo, kAllocHint) before spilling above kDefaultRangeEnd.
+    check(!vm::is_heap_tag(1) && !vm::is_heap_tag(11) && vm::is_heap_tag(2),
+          "VM_MEMORY_MALLOC (1) and VM_MEMORY_MALLOC_NANO (11) stay out of heap range");
+    vm::mark(vm::kAllocHint, vm::kDefaultRangeEnd - vm::kAllocHint, true);
+    uint64_t wrapped = vm::allocate(vm::kPage, vm::kAllocHint, vm::kPage);
+    check(wrapped >= vm::kGuestLo && wrapped < vm::kAllocHint,
+          "default-range allocate wraps into [kGuestLo, kAllocHint) before kDefaultRangeEnd+");
+    if (wrapped) vm::mark(wrapped, vm::kPage, false);
+    vm::mark(vm::kAllocHint, vm::kDefaultRangeEnd - vm::kAllocHint, false);
   }
 
   printf("shareabletest: %s\n", g_fails ? "FAILED" : "all ok");

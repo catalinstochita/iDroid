@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
 	"io/fs"
@@ -16,6 +17,7 @@ import (
 
 	apfs "github.com/blacktop/go-apfs"
 	"github.com/blacktop/go-apfs/types"
+	"golang.org/x/sys/unix"
 
 	"idroid/tools/fwprep/aea"
 )
@@ -462,7 +464,8 @@ func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) err
 		off += n
 		e.bytes.Add(n)
 	}
-	if existing || mode&extractMask != 0 {
+	special := os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+	if existing || mode&extractMask != 0 || mode&special != 0 {
 		if err := out.Chmod(mode); err != nil {
 			out.Close()
 			return err
@@ -470,6 +473,14 @@ func (e *extractor) file(r volumeReader, buf []byte, id uint64, path string) err
 	}
 	if err := out.Close(); err != nil {
 		return err
+	}
+	if mode&(fs.ModeSetuid|fs.ModeSetgid) != 0 {
+		var owner [8]byte
+		binary.LittleEndian.PutUint32(owner[0:4], f.UID)
+		binary.LittleEndian.PutUint32(owner[4:8], f.GID)
+		if err := unix.Setxattr(path, "user.idroid.owner", owner[:], 0); err != nil {
+			return fmt.Errorf("set set-id owner xattr %s: %w", path, err)
+		}
 	}
 	e.files.Add(1)
 	return nil
@@ -485,9 +496,10 @@ func (e *extractor) finish() error {
 	return nil
 }
 
-// unixMode keeps the permission bits; set-id bits mean nothing to the host's file system.
+// unixMode keeps the guest's permission and special bits. The host does not execute these
+// Mach-O files, but ikernel reads their mode/owner and emulates XNU's set-id exec rules.
 func unixMode(m fs.FileMode) fs.FileMode {
-	return m.Perm() | (m & fs.ModeSticky)
+	return m.Perm() | (m & (fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky))
 }
 
 func extractCmd(args []string) error {
@@ -538,7 +550,8 @@ func copyFile(from, to string) error {
 	if err != nil {
 		return err
 	}
-	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm()|0o600)
+	mode := unixMode(info.Mode())
+	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode|0o600)
 	if err != nil {
 		return err
 	}
@@ -549,5 +562,5 @@ func copyFile(from, to string) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
-	return os.Chmod(to, info.Mode().Perm())
+	return os.Chmod(to, mode)
 }

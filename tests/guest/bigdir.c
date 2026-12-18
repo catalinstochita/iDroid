@@ -87,6 +87,16 @@ static int renamed_hint(const char* dir) {
   return ok;
 }
 
+static const char* packed_string(const unsigned char* r, unsigned len, unsigned at) {
+  attrreference_t ref;
+  if (at > len || sizeof ref > len - at) return NULL;
+  memcpy(&ref, r + at, sizeof ref);
+  if (ref.attr_dataoffset < 0 || (unsigned)ref.attr_dataoffset > len - at) return NULL;
+  at += ref.attr_dataoffset;
+  if (!ref.attr_length || ref.attr_length > len - at || r[at + ref.attr_length - 1]) return NULL;
+  return (const char*)r + at;
+}
+
 int main(void) {
   const char* dir = "/tmp/bigdir";
   enum { kFiles = 700 };
@@ -99,8 +109,11 @@ int main(void) {
   }
   struct attrlist al = {0};
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
-  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
+  al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID | ATTR_CMN_FULLPATH;
   int d = open(dir, O_RDONLY | O_DIRECTORY);
+  char parent[1024];
+  if (fcntl(d, F_GETPATH, parent) < 0) return 1;
+  size_t plen = strlen(parent);
   static unsigned char buf[8192];
   static char seen[kFiles];
   int total = 0, calls = 0, bad = 0, n;
@@ -109,12 +122,17 @@ int main(void) {
     unsigned char* r = buf;
     for (int i = 0; i < n; ++i) {
       unsigned len;
+      if (buf + sizeof buf - r < 4) { ++bad; break; }
       memcpy(&len, r, 4);
-      attrreference_t name;
-      memcpy(&name, r + 4 + sizeof(attribute_set_t), sizeof name);
-      const char* nm = (const char*)r + 4 + sizeof(attribute_set_t) + name.attr_dataoffset;
-      if (r + len > buf + sizeof buf || (const unsigned char*)nm + name.attr_length > buf + sizeof buf) { ++bad; break; }
-      int idx = atoi(nm + strlen("entry-with-a-rather-long-name-"));
+      if (len > buf + sizeof buf - r) { ++bad; break; }
+      const unsigned start = 4 + sizeof(attribute_set_t);
+      const char* nm = packed_string(r, len, start);
+      // FULLPATH follows the name reference, object type and 64-bit file ID.
+      const char* full = packed_string(r, len, start + sizeof(attrreference_t) + 4 + 8);
+      static const char prefix[] = "entry-with-a-rather-long-name-";
+      if (!nm || !full || strncmp(nm, prefix, sizeof prefix - 1) ||
+          strncmp(full, parent, plen) || full[plen] != '/' || strcmp(full + plen + 1, nm)) { ++bad; break; }
+      int idx = atoi(nm + sizeof prefix - 1);
       if (idx >= 0 && idx < kFiles) seen[idx]++;
       r += len;
       ++total;

@@ -18,6 +18,22 @@ scripts/boot.sh [options]   # boot iOS as adb's shell user, outside the app (boo
 scripts/sym.sh 0x18053efd8  # resolve a guest address in the firmware's shared cache
 ```
 
+## Installing an unsigned IPA that needs an app group
+
+An unsigned IPA has no signed entitlements to tell the installer which shared container
+the app expects. If the app uses `group.<bundle-id>`, supply that exact ID when installing
+from a computer with a C compiler. For example, for an unsigned Firefox for iOS build:
+
+```sh
+scripts/install-ipa.sh --app-group group.org.mozilla.ios.Firefox firefox-ios-aarch64.ipa
+```
+
+The script signs the app and its bundled PlugIns extensions in a temporary copy. They
+share the app group and keep separate keychain groups. The guest creates the container
+on demand. Use the option again on updates and quit the old process before relaunching.
+Apps that switch from private to shared storage may show first-run setup again. The
+installer does not migrate data between containers.
+
 ## Device targets (`IDROID_TARGET`)
 
 Two locations on a device can hold the firmware, selected via `IDROID_TARGET`
@@ -101,6 +117,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--panel-socket PATH`, `--audio-socket PATH` | Unix sockets for the panel and audio links, beside TCP if both are given; clients must be ikernel's user. The app passes `files/panel.sock` and `files/audio.sock` (the watch's under `files/watch/`); overriding them in `ikernel.args` moves only ikernel's end, not the app's |
 | `--avc-decoder` | Experimental [Android AVC decoder](../spikes/avplayer/README.md) for VideoToolbox on the app's iPhone guest. Off by default. |
 | `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guest. Can be combined with `--avc-decoder`. Off by default. |
+| `--pacga-trap` | On a core without PAuth, keep emulating every `pacga` in the SIGILL handler instead of rewriting the cache's trapping sites to stubs ([pacga.md](pacga.md)); for A/B measurements |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
@@ -193,5 +210,38 @@ host scripts. To add a new patch to the shared cache:
   `/System/Library/xpc/launchd.plist`. A plist dropped into `LaunchDaemons` is ignored. To
   add a permanent iDroid daemon, use `fwprep job`; to inject a temporary job for one test
   boot, see `scripts/test-audio.sh`.
+- **Launch daemons of packages (experimental):** with the Sileo setting on, the app runs
+  `fwprep job -packages`, which copies the jobs packages have put in
+  `/var/jb/Library/LaunchDaemons/*.plist` into that cache (`tools/fwprep/pkgjobs.go`), under
+  keys in `/System/Library/LaunchDaemons/`: launchd starts no job whose key is elsewhere. A
+  job starts at the boot after its package is installed (there is no `launchctl load`) and
+  runs as root unless it names a user. One that takes the label or a Mach service of
+  another job in the cache, or has no label or program, is left out; `files/fwprep-job.log`
+  names each job taken and each left out, with the reason. With the setting off, and in a
+  safe boot, none of them is in the cache.
+- **IOKit services of packages (experimental):** a package can publish an IOKit service
+  that its own daemon answers. Its manifest, a property list in
+  `/var/jb/Library/idroid/IOKitServices/`, names the class (`IOClass`), the Unix socket under
+  `/var/jb` the daemon listens on (`Socket`) and, if wanted, `IOUserClientClass` and other
+  `Properties` (`tools/fwprep/iokitsvc.go`). The same `fwprep job -packages` makes of the
+  manifests `/System/Library/Caches/idroid/package-services.bin`, and `ikernel --sileo` adds
+  the services under `IOResources` and passes what a client asks of one (open, methods with
+  scalars and structures, close) to the daemon; `kernel/iokit_package.h` has what crosses the
+  socket. Not passed on: asynchronous methods, notifications, mapped memory, traps. A class
+  the system already has is left out, and a daemon that is not there or does not answer in
+  ten seconds gives the client an error. `files/fwprep-job.log` names each service taken
+  and each left out. A manifest may also list, under `LaunchDaemons`, labels of the
+  firmware's jobs that `fwprep` disables for want of the service (`launchdDisabledLabels`
+  in `tools/fwprep/launchd.go`): with the service they are in launchd's cache again, started
+  on demand, and no other job can be named. Such a daemon was disabled because its clients
+  wait on it without end when what it needs is missing, so a service that does not answer
+  it brings that back.
+- **Tweaks in daemons (experimental):** with tweak injection on, `ikernel` loads the
+  injector into SpringBoard and the apps, and into the daemons a tweak's filter names
+  under `Executables`. The same `fwprep job -packages` lists those names in
+  `/System/Library/Caches/idroid/tweak-daemons`, which `ikernel` reads when it starts, so
+  a tweak installed later reaches a daemon at the next boot. Never `launchd` or iDroid's own
+  daemons. A daemon that crashes three times with tweaks starts without them until the next
+  boot (`ikernel.log` says so).
 - **Unsigned guest binaries:** `dyld` refuses unsigned code in the root; an ad hoc signature
   (`codesign -s -`) is enough.

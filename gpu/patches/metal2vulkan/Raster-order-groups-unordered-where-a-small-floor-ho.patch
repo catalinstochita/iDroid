@@ -70,10 +70,10 @@ index c52ffd018e10417384c8a56bd36f467b81e5acf9..4aa087b6162cefc398112800b7670a8c
              PrecisionNote::DeviceDepthBias => Degradation::DeviceDepthBias,
              PrecisionNote::SwizzledOpaqueBlackBorder => Degradation::SwizzledOpaqueBlackBorder,
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index fe1bdb08e48398aa8624c9218ad6f972cec69adc..dff8858a94a25271751d15bde934dd64167bbf3b 100644
+index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..eb2e07825438579779ab586052f967712ec3f5c2 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -2109,6 +2109,12 @@ unsafe fn description(
+@@ -2127,6 +2127,12 @@ unsafe fn description(
          unsafe { DeviceDescription::query(instance, raw, ApiVersion::from_packed(floor::VERSION)) };
      described
          .and_then(|description| description.with_enabled(&floor::shader_enables(capabilities)))
@@ -87,7 +87,7 @@ index fe1bdb08e48398aa8624c9218ad6f972cec69adc..dff8858a94a25271751d15bde934dd64
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 7f0d461bf9246c6c56d15feaf3e2e2351b4c243f..83bfe2faecba1e33a4242d1cf9e30a4ffe66be3b 100644
+index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..1d9f39941a6e252f388b395b143e91da69f437d5 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -1001,7 +1001,11 @@ pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => Alph
@@ -139,7 +139,7 @@ index 8f6392de00cfad493c34c1554cb519ad635b7461..6dc08a4fb137601fab4c7d5fc751d3eb
          | N::NativeLogicOperation
          | N::SnormMinimumKept
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
-index 342831c7592b2fccccd41695590bf7ff36074b90..66ab0d64d1c9c40bcb8898e844390c1e3ad58db8 100644
+index 44367bb22457bc1bdb80f192aa4de0bbc6ccb925..fa000c558b315f2997419cdecffab849137eb54e 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
 +++ b/crates/metal2vulkan/src/cache/codec.rs
 @@ -1429,6 +1429,7 @@ codec_enum! {
@@ -151,33 +151,33 @@ index 342831c7592b2fccccd41695590bf7ff36074b90..66ab0d64d1c9c40bcb8898e844390c1e
      BindingSource {
          Buffer(f0), Synthetic { stage, binding }, IdentityArray,
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 68fdad10e3ddd922b8e62fe6010cdb214bedb170..9ed786385c1f15dba9f813b85ce4de250ac9b3ea 100644
+index 2779185f71a391c918967093af505d4779ac20e7..4ef49d61c02e16863910374d81a6d160d9508980 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2477;
-+pub const SEMANTICS_VERSION: u32 = 2478;
+-pub const SEMANTICS_VERSION: u32 = 2482;
++pub const SEMANTICS_VERSION: u32 = 2483;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2477;
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2482;
  /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
  /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
  /// bumps it says what changed; this comment keeps no history.
--pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
-+pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 635;
  
  /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
  /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 634;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2627;
-+pub const RUNTIME_VERSION: u32 = 2628;
+-pub const RUNTIME_VERSION: u32 = 2630;
++pub const RUNTIME_VERSION: u32 = 2631;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -315,10 +315,10 @@ index 50f939d66a6e161f7378a6a612b0420dd1ccbf52..afe2dc1463e5a99917f5b2c6f5062161
      Err(Unsupported::needs_any_of(
          Feature::RasterOrderGroups,
 diff --git a/crates/metal2vulkan/src/pipeline/artifact.rs b/crates/metal2vulkan/src/pipeline/artifact.rs
-index 1e002e58e1149ec24c3765b57e8cf65d2bd9d664..7f191b0922b1f0a9dafdc20d38d3325223cb6ccf 100644
+index 0eace898d6f37b3e13192451aa032225df158d0d..8d263f1ff1a5c4c431c9dfb4aa72af4cacf763c4 100644
 --- a/crates/metal2vulkan/src/pipeline/artifact.rs
 +++ b/crates/metal2vulkan/src/pipeline/artifact.rs
-@@ -1754,6 +1754,16 @@ pub enum PrecisionNote {
+@@ -1755,6 +1755,16 @@ pub enum PrecisionNote {
      ///
      /// Validation derives no tolerance from it: a difference stays a mismatch for review.
      UnorderedFetchWithinDraw,
@@ -335,7 +335,7 @@ index 1e002e58e1149ec24c3765b57e8cf65d2bd9d664..7f191b0922b1f0a9dafdc20d38d33252
      /// A render pipeline draws its private logic operation through Vulkan's `logicOp`
      /// ([`GraphicsState::logic_op`](crate::pipeline::GraphicsState::logic_op)), the device's
      /// native form, into an attachment whose codes Metal's operation takes otherwise: an
-@@ -2311,6 +2321,9 @@ impl PrecisionNote {
+@@ -2312,6 +2322,9 @@ impl PrecisionNote {
              PrecisionNote::UnorderedFetchWithinDraw => {
                  "metal2vulkan-degrade-unordered-fetch-within-draw"
              }

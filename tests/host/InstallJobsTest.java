@@ -42,7 +42,36 @@ public final class InstallJobsTest {
         check(store.resumeShare(key, file) == null); // already published
         String old = "install-" + java.util.UUID.randomUUID() + "-Old.ipa";
         write(new File(store.shares, old), "old");
-        check(store.resumeShare(old, store.claimShare(old)).name.equals("Old.ipa"));
+        InstallJobs.Job legacy = store.resumeShare(old, store.claimShare(old));
+        check(legacy.name.equals("Old.ipa"));
+
+        // Android stopped before removing the claimed sources. The guest finished the first job.
+        File receipt = new File(store.inbox, ".results/" + job.id);
+        write(receipt, "installed\ndev.example.reader");
+        check(new File(store.inbox, job.id).delete());
+        store.fail(legacy, null, "bad ZIP");
+        for (int i = 0; i < 33; i++)
+            store.fail(new InstallJobs.Job(InstallJobs.newId(), "newer.ipa"), null, "bad ZIP");
+
+        // A regular file makes list() fail even when the test process can bypass permissions.
+        File saved = new File(home, "saved-shares");
+        Files.move(store.pendingShares.toPath(), saved.toPath());
+        write(store.pendingShares, "unavailable");
+        store.recover();
+        check(receipt.isFile() && store.list().size() == 35);
+        Files.delete(store.pendingShares.toPath());
+        Files.move(saved.toPath(), store.pendingShares.toPath());
+
+        // Recovery can trim history before GuestShare scans pending-shares on the next boot.
+        store = new InstallJobs(home);
+        store.recover();
+        check(store.resumeShare(key, store.claimShare(key)) == null);
+        check(store.resumeShare(old, store.claimShare(old)) == null);
+        check(receipt.isFile() && store.list().size() == 34);
+        InstallJobs.deletePart(new File(store.pendingShares, key));
+        InstallJobs.deletePart(new File(store.pendingShares, old));
+        store.recover();
+        check(!receipt.exists() && store.list().size() == 32);
     }
 
     static void clipboard(File home) throws IOException {
@@ -98,9 +127,23 @@ public final class InstallJobsTest {
         }
     }
 
+    private static void handoff(File home) {
+        InstallJobs store = new InstallJobs(home);
+        String id = InstallJobs.newId();
+        File pending = new File(store.inbox, id);
+        File claim = new File(home, "root/private/var/mobile/Library/iDroidInstallTransactions/" + id);
+        check(!store.guestBusy());
+        check(pending.mkdirs() && store.guestBusy());
+        check(claim.mkdirs() && pending.renameTo(new File(claim, "input")));
+        check(store.guestBusy());
+        InstallJobs.deletePart(claim);
+        check(!store.guestBusy());
+    }
+
     public static void main(String[] args) throws Exception {
         File home = Files.createTempDirectory("ipa-job-test").toFile();
         try {
+            handoff(new File(home, "handoff"));
             clipboard(home);
             helper(home);
             metadata(new File(home, "metadata"));

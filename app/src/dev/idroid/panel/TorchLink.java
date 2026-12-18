@@ -53,7 +53,8 @@ final class TorchLink {
     private byte[] lastStatus;
     private boolean fresh;
     private LocalSocket socket;
-    private boolean started;
+    private int pokeGen;
+    private volatile boolean initialized;
 
     private TorchLink(Context c) {
         app = c;
@@ -64,8 +65,22 @@ final class TorchLink {
     }
 
     static synchronized void start(Context c) {
-        if (instance == null) instance = new TorchLink(c.getApplicationContext());
-        instance.begin();
+        if (instance != null) return;
+        instance = new TorchLink(c.getApplicationContext());
+        new Thread(instance::begin, "torch-link").start();
+    }
+
+    /** Wakes any reconnect backoff immediately when a new ikernel process starts. */
+    static void poke() {
+        TorchLink t;
+        synchronized (TorchLink.class) {
+            t = instance;
+        }
+        if (t == null) return;
+        synchronized (t.lock) {
+            t.pokeGen++;
+            t.lock.notifyAll();
+        }
     }
 
     /** Turns the LED off if iDroid turned it on (e.g. on Kernel.shutdown()). */
@@ -74,7 +89,8 @@ final class TorchLink {
         synchronized (TorchLink.class) {
             t = instance;
         }
-        if (t != null) t.turnOffIfOwned();
+        // Until the probe completes this link cannot own a torch or accept a request.
+        if (t != null && t.initialized) t.turnOffIfOwned();
     }
 
     static int levelToStrength(float level, int maxStrength) {
@@ -86,8 +102,7 @@ final class TorchLink {
     }
 
     private void begin() {
-        if (started) return;
-        started = true;
+        // Camera enumeration can block on Binder. Do it on the link thread before connecting.
         cm = app.getSystemService(CameraManager.class);
         probeHardware();
         synchronized (lock) {
@@ -140,7 +155,8 @@ final class TorchLink {
                 Log.w(TAG, "cannot register torch callback", e);
             }
         }
-        new Thread(this::run, "torch-link").start();
+        initialized = true;
+        run();
     }
 
     private void probeHardware() {
@@ -306,10 +322,12 @@ final class TorchLink {
     }
 
     private void run() {
+        int attempt = 0;
         while (true) {
             byte[] status = null;
             LocalSocket s = null;
             boolean interrupted = false;
+            int seenPoke = 0;
             synchronized (lock) {
                 while (!fresh) {
                     try {
@@ -320,6 +338,7 @@ final class TorchLink {
                     }
                 }
                 if (!interrupted) {
+                    seenPoke = pokeGen;
                     status = lastStatus;
                     fresh = false;
                     s = socket;
@@ -334,11 +353,25 @@ final class TorchLink {
                 OutputStream out = s.getOutputStream();
                 out.write(status);
                 out.flush();
+                attempt = 0;
             } catch (IOException e) {
                 lost(s);
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException x) {
+                long delayMs = BootWait.retryDelayMs(attempt++, 1000);
+                long deadline = System.nanoTime() + delayMs * 1_000_000L;
+                synchronized (lock) {
+                    while (pokeGen == seenPoke) {
+                        long leftNs = deadline - System.nanoTime();
+                        if (leftNs <= 0) break;
+                        try {
+                            lock.wait(leftNs / 1_000_000L, (int) (leftNs % 1_000_000L));
+                        } catch (InterruptedException x) {
+                            interrupted = true;
+                            break;
+                        }
+                    }
+                    if (pokeGen != seenPoke) attempt = 0;
+                }
+                if (interrupted) {
                     turnOffIfOwned();
                     return;
                 }

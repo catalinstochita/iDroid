@@ -49,7 +49,35 @@ public class LogTailTest {
         });
     }
 
+    private static void previousBoot() throws IOException {
+        File dir = Files.createTempDirectory("boot").toFile();
+        File log = new File(dir, "ikernel.log");
+        File previous = new File(dir, "ikernel.previous.log");
+        try {
+            byte[] large = new byte[65540];
+            large[3] = '\n';
+            large[large.length - 2] = '\n';
+            large[large.length - 1] = 'a';
+            Files.write(log.toPath(), large);
+            LogShare.beforeBoot(dir);
+            if (previous.length() != 65536) throw new AssertionError("exact line boundary");
+            large[3] = 'x';
+            Files.write(log.toPath(), large);
+            LogShare.beforeBoot(dir);
+            if (previous.length() != 1 || Files.readAllBytes(previous.toPath())[0] != 'a')
+                throw new AssertionError("partial line");
+            Files.delete(log.toPath());
+            LogShare.beforeBoot(dir);
+            if (previous.exists()) throw new AssertionError("stale boot");
+        } finally {
+            log.delete();
+            previous.delete();
+            dir.delete();
+        }
+    }
+
     private static void rotation() throws IOException {
+        previousBoot();
         File dir = Files.createTempDirectory("share").toFile();
         try {
             File first = archive(dir, 1);
@@ -75,8 +103,29 @@ public class LogTailTest {
         }
     }
 
+    private static void excerpt(String content, int limit, String expected) throws IOException {
+        File log = File.createTempFile("excerpt", ".log");
+        try {
+            Files.write(log.toPath(), content.getBytes(StandardCharsets.UTF_8));
+            StringBuilder out = new StringBuilder();
+            LogShare.appendExcerpt(out, log, limit);
+            String header = expected.isEmpty() ? "" : "\n--- " + log.getName() + " ---\n";
+            if (!(header + expected).equals(out.toString())) throw new AssertionError(out.toString());
+        } finally {
+            log.delete();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         rotation();
+        excerpt("", 4, "");
+        excerpt("aaa\nbbb\n", 4, "bbb\n");
+        excerpt("aaa\nbbb\n", 3, "");
+        excerpt("abc\n中文", 7, "中文");
+        StringBuilder hundred = new StringBuilder();
+        for (int i = 0; i < 100; i++) hundred.append(i).append('\n');
+        excerpt("old\n" + hundred, 8192, hundred.toString());
+        excerpt("old\n" + hundred.toString().trim(), 8192, hundred.toString().trim());
         FutureTask<Void> task = new FutureTask<>(() -> {
             check("aaa\nbbb\n", 6, null, "");
             check("aaa\nbbb\n", 6, "new\n", "bbb\n");

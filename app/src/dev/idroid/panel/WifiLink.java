@@ -16,12 +16,15 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.net.TransportInfo;
+import android.net.wifi.ScanResult;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -29,18 +32,32 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
  * The client end of ikernel's Wi-Fi link (kernel/hostlink.h): mirrors Android's live
- * Wi-Fi state, link properties, security type, and signal metrics into iOS's en0 bridge
- * (kernel/wifi.h). Without location permission Android redacts SSID and BSSID, in which
- * case the guest receives the synthetic "Android Wi-Fi" identity.
+ * Wi-Fi state, nearby scan tables, link properties, security type, and signal metrics
+ * into iOS's en0 bridge (kernel/wifi.h), and triggers fresh scans on guest scan
+ * requests using public Android SDK APIs. Without location permission Android redacts
+ * SSID, BSSID, and scan results, in which case the guest receives the synthetic
+ * "Android Wi-Fi" identity.
  */
 final class WifiLink {
-    private static final int MAGIC = 0x46574449;  // 'IDWF'
+    private static final int MAGIC = 0x46574449;       // 'IDWF'
+    private static final int SCAN_MAGIC = 0x53574449;  // 'IDWS'
+    private static final int CMD_MAGIC = 0x43574449;   // 'IDWC'
+
+    private static final int CMD_SCAN = 1;
+
+    private static final int MAX_SCAN_RESULTS = 64;
+    private static final int MAX_SCAN_IE_BYTES = 512;
+    private static final int SCAN_ENTRY_BYTES = 564;
+    private static final int COMMAND_BYTES = 16;
+
     private static final byte[] FALLBACK_SSID = "Android Wi-Fi".getBytes(StandardCharsets.UTF_8);
     private static final byte[] FALLBACK_BSSID = {0x02, (byte) 0xd2, 0x7a, 0x00, 0x00, 0x02};
 
@@ -62,10 +79,14 @@ final class WifiLink {
     private final Object lock = new Object();
     private final LinkedHashMap<Network, NetEntry> wifiNetworks = new LinkedHashMap<>();
     private byte[] last;
+    private byte[] lastScans;
     private boolean fresh;
+    private boolean freshScans;
+    private int scanSeq;
     private LocalSocket socket;
     private boolean started;
     private int sessionGen;
+    private int pokeGen;
     private Thread worker;
     private ConnectivityManager.NetworkCallback networkCallback;
     private BroadcastReceiver receiver;
@@ -79,12 +100,27 @@ final class WifiLink {
     }
 
     static synchronized void start(Context c) {
+        HostPrivilege.onWifiLinkStarted(c);
         if (instance == null) instance = new WifiLink(c.getApplicationContext());
         instance.begin();
     }
 
+    /** Wakes any reconnect backoff immediately when a new ikernel process starts. */
+    static void poke() {
+        WifiLink cur;
+        synchronized (WifiLink.class) {
+            cur = instance;
+        }
+        if (cur == null) return;
+        synchronized (cur.lock) {
+            cur.pokeGen++;
+            cur.lock.notifyAll();
+        }
+    }
+
     static synchronized void stop() {
         if (instance != null) instance.shutdown();
+        HostPrivilege.onWifiLinkStopped();
     }
 
     /** Nudges the link to re-send when Android's default IPv4 route changes (e.g. VPN or cellular). */
@@ -146,13 +182,18 @@ final class WifiLink {
         BroadcastReceiver r = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                publishIfStarted();
+                if (intent != null && WifiManager.SCAN_RESULTS_AVAILABLE_ACTION.equals(intent.getAction())) {
+                    publishScansIfStarted();
+                } else {
+                    publishIfStarted();
+                }
             }
         };
         IntentFilter filter = new IntentFilter();
         filter.addAction(WifiManager.WIFI_STATE_CHANGED_ACTION);
         filter.addAction(WifiManager.RSSI_CHANGED_ACTION);
         filter.addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION);
+        filter.addAction(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION);
         if (Build.VERSION.SDK_INT >= 33)
             app.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED);
         else
@@ -172,8 +213,11 @@ final class WifiLink {
             worker = t;
         }
 
+        // Publish the primary Wi-Fi state and start the worker before querying scan results
+        // so ikernel's initial wifi::wait_for_report() receives the link state right away.
         publish();
         t.start();
+        publishScansIfStarted();
     }
 
     private void shutdown() {
@@ -186,6 +230,7 @@ final class WifiLink {
             started = false;
             sessionGen++;
             fresh = false;
+            freshScans = false;
             wifiNetworks.clear();
             cb = networkCallback;
             networkCallback = null;
@@ -197,13 +242,11 @@ final class WifiLink {
             worker = null;
             lock.notifyAll();
         }
-        if (cb != null) {
-            ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
-            if (cm != null) {
-                try {
-                    cm.unregisterNetworkCallback(cb);
-                } catch (IllegalArgumentException ignored) {
-                }
+        ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
+        if (cm != null && cb != null) {
+            try {
+                cm.unregisterNetworkCallback(cb);
+            } catch (IllegalArgumentException ignored) {
             }
         }
         if (r != null) {
@@ -375,6 +418,10 @@ final class WifiLink {
 
     @SuppressWarnings("deprecation")
     private WifiInfo currentWifiInfo(NetworkCapabilities caps) {
+        if (HostPrivilege.isAvailable()) {
+            WifiInfo priv = HostPrivilege.getPrivilegedConnectionInfo();
+            if (priv != null) return priv;
+        }
         if (Build.VERSION.SDK_INT >= 29 && caps != null) {
             TransportInfo ti = caps.getTransportInfo();
             if (ti instanceof WifiInfo) return (WifiInfo) ti;
@@ -517,13 +564,171 @@ final class WifiLink {
         b.put(ssidField);
         b.put(bssidBytes, 0, 6);
         b.put(associated ? security : SEC_UNKNOWN);
-        b.put(new byte[9]);  // reserved
+        b.put((byte) 0);  // reserved0
+        b.putInt(0);      // reserved[0]
+        b.putInt(0);      // reserved[1]
 
         synchronized (lock) {
             if (!started) return;
             last = b.array();
             fresh = true;
             lock.notifyAll();
+        }
+    }
+
+    private void publishScansIfStarted() {
+        synchronized (lock) {
+            if (!started) return;
+        }
+        publishScans();
+    }
+
+    private static byte mapScanCapabilities(String caps) {
+        if (caps == null || caps.isEmpty()) return SEC_OPEN;
+        String u = caps.toUpperCase(java.util.Locale.ROOT);
+        if (u.contains("SAE")) return SEC_WPA3_SAE;
+        if (u.contains("EAP")) return SEC_EAP;
+        if (u.contains("OWE")) return SEC_OPEN;
+        if (u.contains("PSK") || u.contains("WPA2") || u.contains("WPA"))
+            return SEC_WPA2_PSK;
+        if (u.contains("WEP")) return SEC_WEP;
+        return SEC_OPEN;
+    }
+
+    private static int packScanIes(ScanResult sr, byte[] dst) {
+        if (Build.VERSION.SDK_INT < 30 || sr == null) return 0;
+        List<ScanResult.InformationElement> elems;
+        try {
+            elems = sr.getInformationElements();
+        } catch (RuntimeException e) {
+            return 0;
+        }
+        if (elems == null || elems.isEmpty()) return 0;
+        int pos = 0;
+        for (ScanResult.InformationElement ie : elems) {
+            if (ie == null) continue;
+            int id = ie.getId();
+            if (id < 0 || id > 255) continue;
+            ByteBuffer bb = ie.getBytes();
+            if (bb == null) continue;
+            int payloadLen = bb.remaining();
+            if (payloadLen < 0) continue;
+            boolean hasExt = (id == 255);
+            int totalLen = payloadLen + (hasExt ? 1 : 0);
+            if (totalLen > 255) continue;
+            if (pos + 2 + totalLen > dst.length) break;
+            dst[pos++] = (byte) id;
+            dst[pos++] = (byte) totalLen;
+            if (hasExt) {
+                dst[pos++] = (byte) ie.getIdExt();
+            }
+            bb.get(dst, pos, payloadLen);
+            pos += payloadLen;
+        }
+        return pos;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void publishScans() {
+        List<ScanResult> raw = HostPrivilege.isAvailable()
+                ? HostPrivilege.getPrivilegedWifiScanResults() : null;
+        if (raw == null) {
+            WifiManager wm = app.getSystemService(WifiManager.class);
+            if (wm != null) {
+                try {
+                    raw = wm.getScanResults();
+                } catch (SecurityException ignored) {
+                    raw = null;
+                }
+            }
+        }
+
+        List<ScanResult> filtered = new ArrayList<>();
+        if (raw != null) {
+            for (ScanResult sr : raw) {
+                if (sr == null || sr.frequency < 2400 || sr.frequency > 7200) continue;
+                if (sr.SSID == null || sr.SSID.isEmpty()) continue;
+                if (sr.SSID.getBytes(StandardCharsets.UTF_8).length > 32) continue;
+                filtered.add(sr);
+            }
+        }
+        Collections.sort(filtered, new Comparator<ScanResult>() {
+            @Override
+            public int compare(ScanResult a, ScanResult b) {
+                return Integer.compare(b.level, a.level);
+            }
+        });
+        int count = Math.min(filtered.size(), MAX_SCAN_RESULTS);
+
+        int seq;
+        synchronized (lock) {
+            if (!started) return;
+            seq = ++scanSeq;
+        }
+        ByteBuffer b = ByteBuffer.allocate(12 + count * SCAN_ENTRY_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        b.putInt(SCAN_MAGIC);
+        b.putInt(seq);
+        b.putInt(count);
+        byte[] ieBuf = new byte[MAX_SCAN_IE_BYTES];
+        byte[] ssidField = new byte[32];
+        for (int i = 0; i < count; i++) {
+            ScanResult sr = filtered.get(i);
+            b.putInt(sr.level);
+            b.putInt(sr.frequency);
+            b.putShort((short) 0);  // capability synthesized from security
+            b.put(mapScanCapabilities(sr.capabilities));
+            byte[] ssidBytes = sr.SSID.getBytes(StandardCharsets.UTF_8);
+            int slen = Math.min(ssidBytes.length, 32);
+            b.put((byte) slen);
+            java.util.Arrays.fill(ssidField, (byte) 0);
+            System.arraycopy(ssidBytes, 0, ssidField, 0, slen);
+            b.put(ssidField);
+            byte[] bssid = parseMac(sr.BSSID);
+            b.put(bssid != null ? bssid : FALLBACK_BSSID, 0, 6);
+            int ieLen = packScanIes(sr, ieBuf);
+            b.putShort((short) ieLen);
+            if (ieLen > 0) b.put(ieBuf, 0, ieLen);
+            if (ieLen < MAX_SCAN_IE_BYTES) b.put(new byte[MAX_SCAN_IE_BYTES - ieLen]);
+        }
+
+        synchronized (lock) {
+            if (!started) return;
+            lastScans = b.array();
+            freshScans = true;
+            lock.notifyAll();
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void handleCommand(byte[] pkt) {
+        ByteBuffer b = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN);
+        int magic = b.getInt();
+        if (magic != CMD_MAGIC) return;
+        b.getInt(); // seq
+        int op = b.getInt();
+        b.getInt(); // arg
+
+        if (op == CMD_SCAN) {
+            boolean startedScan = HostPrivilege.isAvailable() && HostPrivilege.startWifiScan();
+            if (!startedScan) {
+                WifiManager wm = app.getSystemService(WifiManager.class);
+                if (wm != null) {
+                    try {
+                        wm.startScan();
+                    } catch (SecurityException ignored) {
+                    }
+                }
+            }
+            publishScansIfStarted();
+        }
+    }
+
+    private static void readFully(InputStream in, byte[] buf) throws IOException {
+        int off = 0;
+        while (off < buf.length) {
+            int n = in.read(buf, off, buf.length - off);
+            if (n < 0) throw new EOFException();
+            off += n;
         }
     }
 
@@ -541,11 +746,13 @@ final class WifiLink {
     }
 
     private void run(int gen) {
+        int attempt = 0;
         while (true) {
-            byte[] report;
+            byte[] packet = null;
             LocalSocket s;
+            int seenPoke;
             synchronized (lock) {
-                while (started && sessionGen == gen && !fresh) {
+                while (started && sessionGen == gen && !fresh && !freshScans) {
                     try {
                         lock.wait();
                     } catch (InterruptedException e) {
@@ -553,22 +760,40 @@ final class WifiLink {
                     }
                 }
                 if (!started || sessionGen != gen) return;
-                report = last;
-                fresh = false;
+                seenPoke = pokeGen;
+                if (fresh && last != null) {
+                    packet = last;
+                    fresh = false;
+                } else if (freshScans && lastScans != null) {
+                    packet = lastScans;
+                    freshScans = false;
+                }
                 s = socket;
             }
+            if (packet == null) continue;
             try {
                 if (s == null) s = connect(gen);
                 if (s == null) return;
                 OutputStream out = s.getOutputStream();
-                out.write(report);
+                out.write(packet);
                 out.flush();
+                attempt = 0;
             } catch (IOException e) {
                 lost(s, gen);
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException x) {
-                    return;
+                long delayMs = BootWait.retryDelayMs(attempt++, 1000);
+                long deadline = System.nanoTime() + delayMs * 1_000_000L;
+                synchronized (lock) {
+                    while (started && sessionGen == gen && pokeGen == seenPoke) {
+                        long leftNs = deadline - System.nanoTime();
+                        if (leftNs <= 0) break;
+                        try {
+                            lock.wait(leftNs / 1_000_000L, (int) (leftNs % 1_000_000L));
+                        } catch (InterruptedException x) {
+                            return;
+                        }
+                    }
+                    if (!started || sessionGen != gen) return;
+                    if (pokeGen != seenPoke) attempt = 0;
                 }
             }
         }
@@ -596,7 +821,11 @@ final class WifiLink {
         }
         new Thread(() -> {
             try {
-                while (s.getInputStream().read() >= 0) {
+                InputStream in = s.getInputStream();
+                byte[] cmd = new byte[COMMAND_BYTES];
+                while (true) {
+                    readFully(in, cmd);
+                    handleCommand(cmd);
                 }
             } catch (IOException ignored) {
             }
@@ -610,7 +839,8 @@ final class WifiLink {
             if (socket != s) return;
             socket = null;
             if (started && sessionGen == gen) {
-                fresh = true;
+                if (last != null) fresh = true;
+                if (lastScans != null) freshScans = true;
                 lock.notifyAll();
             }
         }

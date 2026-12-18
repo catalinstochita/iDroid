@@ -2,16 +2,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Install an unencrypted .ipa from the host PC into iDroid's inbox on a connected Android device.
-# Usage: scripts/install-ipa.sh [--serial SERIAL] <path/to/app.ipa>
+# Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] <path/to/app.ipa>
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/install-ipa.sh [--serial SERIAL] <path/to/app.ipa>
+Usage: scripts/install-ipa.sh [--serial SERIAL] [--app-group ID] <path/to/app.ipa>
 
 Unpacks Payload/ from an unencrypted .ipa on the PC and installs it into
 iDroid's inbox on the connected Android device (requires root `su` or debuggable `run-as`).
 The app icon appears on the iOS Home Screen automatically once idroid-installd processes it.
+
+--app-group ID   Sign an unsigned app and its extensions with group.<app bundle ID>.
+                 Requires a host C compiler. The original IPA is unchanged.
 
 Environment:
   ANDROID_SERIAL   Target adb device serial (default: auto-detect USB device)
@@ -20,9 +23,15 @@ EOF
 
 SERIAL="${ANDROID_SERIAL:-}"
 IPA=""
+APP_GROUP=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --app-group)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "error: --app-group requires an ID" >&2; exit 2; }
+      APP_GROUP="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -54,7 +63,9 @@ command -v adb >/dev/null 2>&1 || {
   exit 1
 }
 
-python3 "$(dirname "$0")/ipa-preflight.py" "$IPA"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+APP_NAME="$(python3 "$(dirname "$0")/ipa-preflight.py" "$IPA" --extract "$TMP")"
 
 if [ -z "$SERIAL" ]; then
   # Prefer USB-connected device, falling back to first ready device.
@@ -65,72 +76,54 @@ if [ -z "$SERIAL" ]; then
 fi
 [ -n "$SERIAL" ] || { echo "error: no connected adb device found" >&2; exit 1; }
 
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+if [ -n "$APP_GROUP" ]; then
+  # Keep the compiler output separate from all paths supplied by the archive.
+  SIGN_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP" "$SIGN_DIR"' EXIT
+  "${CC:-cc}" -O2 "$(dirname "$0")/sign-app-group.c" -o "$SIGN_DIR/sign-app-group"
+  python3 - "$TMP" "$APP_GROUP" "$SIGN_DIR/sign-app-group" <<'PY'
+import pathlib
+import plistlib
+import re
+import subprocess
+import sys
+from xml.parsers.expat import ExpatError
 
-APP_NAME="$(python3 - "$IPA" "$TMP" <<'PY'
-import os, re, sys, zipfile
-
-ipa_path, out_dir = sys.argv[1], sys.argv[2]
-if not zipfile.is_zipfile(ipa_path):
-    sys.stderr.write(f"error: not a valid ZIP/IPA archive: {ipa_path}\n")
-    sys.exit(1)
-
-found_payload = False
-app_bundle = ""
-out_real = os.path.realpath(out_dir)
-
-with zipfile.ZipFile(ipa_path) as zf:
-    for info in zf.infolist():
-        name = re.sub(r"^(?:\./)+", "", info.filename)
-        if not name.startswith("Payload/"):
-            continue
-        found_payload = True
-        parts = name.split("/")
-        if len(parts) >= 2 and parts[1].endswith(".app") and not app_bundle:
-            app_bundle = parts[1]
-        dest = os.path.realpath(os.path.join(out_dir, name))
-        if dest != out_real and not dest.startswith(out_real + os.sep):
-            continue
-        if info.is_dir():
-            os.makedirs(dest, exist_ok=True)
-            continue
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        # Keep symlinks only when they resolve inside their .app bundle.
-        mode = (info.external_attr >> 16) & 0o170000
-        if mode == 0o120000:
-            target = zf.read(info).decode("utf-8", errors="surrogateescape")
-            if os.path.isabs(target):
-                continue
-            bundle_root = (
-                os.path.realpath(os.path.join(out_real, "Payload", parts[1]))
-                if len(parts) >= 2 and parts[1].endswith(".app")
-                else out_real
-            )
-            resolved = os.path.realpath(os.path.join(os.path.dirname(dest), target))
-            if resolved != bundle_root and not resolved.startswith(bundle_root + os.sep):
-                continue
-            if os.path.lexists(dest):
-                os.unlink(dest)
-            os.symlink(target, dest)
-        else:
-            with zf.open(info) as src, open(dest, "wb") as dst:
-                while True:
-                    chunk = src.read(65536)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-            perm = (info.external_attr >> 16) & 0o777
-            if perm:
-                os.chmod(dest, perm)
-
-if not found_payload:
-    sys.stderr.write(f"error: no Payload/ directory in {ipa_path}\n")
-    sys.exit(1)
-
-print(app_bundle or "unknown.app")
+root = pathlib.Path(sys.argv[1])
+group = sys.argv[2]
+apps = list((root / "Payload").glob("*.app"))
+if len(apps) != 1:
+    sys.exit("error: expected exactly one app")
+app = apps[0]
+plugins = app / "PlugIns"
+if plugins.is_symlink():
+    sys.exit("error: invalid PlugIns directory")
+for bundle in [app, *plugins.glob("*.appex")]:
+    plist = bundle / "Info.plist"
+    if bundle.is_symlink() or plist.is_symlink():
+        sys.exit("error: invalid app or extension bundle")
+    try:
+        info = plistlib.loads(plist.read_bytes())
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as error:
+        sys.exit(f"error: cannot read {plist}: {error}")
+    if not isinstance(info, dict):
+        sys.exit(f"error: invalid Info.plist in {bundle.name}")
+    identifier = info.get("CFBundleIdentifier")
+    name = info.get("CFBundleExecutable")
+    if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9.-]+", identifier):
+        sys.exit("error: invalid bundle ID")
+    if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):
+        sys.exit("error: invalid executable name")
+    if bundle == app:
+        parent = identifier
+        if group != "group." + parent:
+            sys.exit("error: expected group." + parent)
+    elif not identifier.startswith(parent + "."):
+        sys.exit("error: unrelated extension " + identifier)
+    if subprocess.call([sys.argv[3], bundle / name, identifier, group]):
+        sys.exit(1)
 PY
-)"
+fi
 
 ENTRY="$(date +%Y%m%d-%H%M%S)-$$"
 

@@ -10,6 +10,8 @@
 
 namespace idroid::kevent {
 
+constexpr int kMaxKqs = 4096;
+
 trap::Sys kqueue_create();
 bool is_kqueue(int fd);
 bool is_internal_fd(int fd);
@@ -29,11 +31,24 @@ void socket_ready(int fd);
 void fd_duplicated(int from, int to);
 void fd_gone(int fd);
 void socket_connecting(int fd);
+// Reserve a dup2/dup3 destination across watch teardown and host replacement.
+class FdReplacement {
+ public:
+  explicit FdReplacement(int fd);
+  ~FdReplacement();
+  FdReplacement(const FdReplacement&) = delete;
+  FdReplacement& operator=(const FdReplacement&) = delete;
+ private:
+  int fd_;
+};
 // Before close or replacement: leave fd intact if moving an internal watch fails.
 int fd_closed(int fd);
 // The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
 void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
+// Synchronizes private edge-watch descriptor tracking across host fork().
+void before_fork();
+void after_fork(bool child);
 // In a new process: no knotes, kqueues or helper threads.
 void reset_after_fork();
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374
@@ -44,8 +59,10 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369
 // count and the remaining data bytes in *data_left.
 // `manager`: collect only the knotes registered for the event manager (their qos has
 // _PTHREAD_PRIORITY_EVENT_MANAGER_FLAG), else only the others.
+// If requested, snapshot remaining deliverable work before releasing the lock.
+// The exclusive manager must instead recheck after giving up ownership.
 int workq_collect(uint64_t changes, int nchanges, uint64_t list, uint64_t data_buf,
-                  uint64_t data_size, uint64_t* data_left, bool manager);
+                  uint64_t data_size, uint64_t* data_left, bool manager, bool* pending = nullptr);
 
 // Workloops: a thread serves the workloop `id`. Applies `changes` (from
 // THREAD_WORKLOOP_RETURN when `returning`), then collects its events into list (the id

@@ -30,6 +30,7 @@ import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.VelocityTracker;
+import android.view.ViewGroup;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.Window;
@@ -109,11 +110,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private final ZoomButton zoomButton;  // iPad only
     private static final float ZOOM_MOST = 4f, ZOOM_BUTTON_DP = 44f, ZOOM_BUTTON_MARGIN_DP = 14f;
+    static final String PAD_ZOOM = "pad_zoom_panel";  // panel prefs: two fingers zoom the view, not iPadOS
     private boolean zoomTakes = true;  // main thread: two fingers are the view's, not iPadOS's
     private float zoom = 1f;           // guarded by lock
     private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
     private boolean zooming;          // main thread: the gesture under way is the view's
-    private float zoomFrom, zoomSpan, zoomAtX, zoomAtY;  // main thread: where the gesture began
+    private float zoomFrom, zoomSpan, zoomAtX, zoomAtY;  // main thread: the panel point between the fingers
     private Runnable onLayout;
     private final android.graphics.Path outline = new android.graphics.Path();  // guarded by lock
     /**
@@ -122,6 +124,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      */
     private final android.graphics.Matrix pose = new android.graphics.Matrix(), poseBack = new android.graphics.Matrix();
     private boolean posed, away;  // away: its back is to the eye, and nothing of it shows
+    // Only WatchCase calls pose(). Until then input need not take the native display lock.
+    private volatile boolean hasPoseSource;
     private static final int MAX_FINGERS = 5;
     /** How near the top or bottom edge, in mm of this screen's glass, a finger comes down to be taken for one coming in over it. */
     private static final float RIM_MM = 5f;
@@ -176,6 +180,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         if (resetOrientation) removeCallbacks(orientationResync);
+        // Keep the last guest level across reconnects to the same boot. A replacement
+        // BootStats is a new guest: drop the cached level even when this observation is
+        // not marked fresh. A retired link can skip the first fresh observe, and the
+        // next start then passes fresh=false while Kernel.stats is already the new boot.
+        post(() -> {
+            synchronized (lock) {
+                if (link != source) return;
+            }
+            if (guestBrightnessBoot == boot) return;
+            guestBrightnessBoot = boot;
+            guestBrightness = -1;
+            if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
+        });
     }
 
     void sampleFrames() {
@@ -217,12 +234,46 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int cursorX, cursorY, cursorW, cursorH, cursorPanelW, cursorPanelH;  // guarded by lock
     private boolean cursorVisible;  // guarded by lock
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    static final String MAC_TRACKPAD = "mac_trackpad";
+    /**
+     * Cosmetic only: on a phone, a cutout is a persistent overlay (CutoutView) above the panel, not
+     * part of its frame drawing, so it stays whatever the guest or the GPU layer draws. Island: a
+     * Dynamic-Island pill. Notch: iPhone 14's notch, hung from the panel's top edge. Portrait only.
+     * Sizes are fractions of the panel's width; the centre follows the camera hole when the window
+     * reports one in its top band (see punchHole()), else the middle of the panel.
+     */
+    static final String NOTCH_STYLE = "notch_style";  // "off", "island" or "notch"
+    static final int CUTOUT_OFF = 0, CUTOUT_ISLAND = 1, CUTOUT_NOTCH = 2;
+    // iPhone 14 Pro proportions: the island pill is ~378 x ~111 px on the 1179-px panel (32% x 9.4%
+    // of panel width), sitting just under the status bar. The notch is 485 x 101 px (41.5% x 8.6%).
+    static final float ISLAND_WIDTH_FRAC = 0.32f, ISLAND_HEIGHT_FRAC = 0.094f, ISLAND_MARGIN_FRAC = 0.03f;
+    static final float NOTCH_WIDTH_FRAC = 0.415f, NOTCH_HEIGHT_FRAC = 0.086f;  // iPhone 14: 485x101 px
+    static final float NOTCH_CORNER = 0.4f;  // bottom corner radius, a share of the notch's height; top corners square
+    private final SharedPreferences islandPrefs;
+    private final SharedPreferences.OnSharedPreferenceChangeListener islandChanged = (prefs, key) -> {
+        if (key == null || NOTCH_STYLE.equals(key)) refreshDynamicIsland(prefs);
+    };
+    private volatile int cutout;  // CUTOUT_*
+    private volatile int cutoutQuadrant;  // the panel's quarter-turns when islandPill was last laid out
+    private volatile float[] cachedHole;  // the camera hole, cached on the UI thread (layoutScreen runs off it)
+    private final RectF islandPill = new RectF();  // guarded by lock, in this view's coordinates, empty when off
+    private final Paint islandPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private CutoutView cutoutView;  // phone only: the overlay that carries islandPill above the panel
     private final SharedPreferences macTouchPrefs;
     private final SharedPreferences.OnSharedPreferenceChangeListener macTouchChanged = (prefs, key) -> {
-        if (key == null || MAC_TRACKPAD.equals(key)) refreshMacTouchMode();
+        if (MacTouchMode.changed(key)) refreshMacTouchMode();
     };
-    private boolean relativeTouch;     // main thread: mode of the live contacts
+    /** iPad only: the "panel" prefs, so Settings' Panel zoom switch reaches a live view. */
+    private final SharedPreferences padZoomPrefs;
+    private final SharedPreferences.OnSharedPreferenceChangeListener padZoomChanged = (prefs, key) -> {
+        if (key == null || PAD_ZOOM.equals(key)) {
+            boolean takes = prefs.getBoolean(PAD_ZOOM, true);
+            // Apply on the main thread: zoomTakes is read and written there by the gesture.
+            post(() -> applyZoomTakes(takes));
+        }
+    };
+    private MacTouchMode touchMode;     // main thread: mode of the live contacts
+    private final MacMenuBar menuBar;
+    private final MacTouchMouse touchMouse;
     private final int[] pointerOfFinger = new int[MAX_FINGERS];
     /** Where each finger last was on the panel (0 to 1 each way), for a cancel that no event brings. */
     private final float[] fingerX = new float[MAX_FINGERS], fingerY = new float[MAX_FINGERS];
@@ -230,6 +281,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int stylusPointerId = -1;
     private float stylusX, stylusY;
     private boolean mouseHasLast;
+    private final float[] mousePosition = new float[2];
     private float mouseLastX, mouseLastY;
     private int mouseButtons;
     private boolean mouseSplashPress;  // a press the splash took: none of it goes to the desktop
@@ -283,9 +335,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         Device device = Device.current(context);
         watch = device == Device.WATCH;
         mac = device == Device.MAC;
+        int slop = ViewConfiguration.get(context).getScaledTouchSlop();
+        menuBar = mac ? new MacMenuBar(device.home(context), slop, this::sendDirect) : null;
+        touchMouse = mac ? new MacTouchMouse(slop, this::sendContacts) : null;
         phoneDisplayPrefs = device == Device.PHONE
                 ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
+        padZoomPrefs = device == Device.PAD ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
+        islandPrefs = device == Device.PHONE ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
+        cutout = islandPrefs != null ? cutoutStyle(islandPrefs) : CUTOUT_OFF;
+        islandPaint.setColor(Color.BLACK);
+        cutoutView = islandPrefs != null ? new CutoutView(context) : null;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
@@ -297,11 +357,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         readyAtLatest = watch ? WATCH_READY_MS : mac ? MAC_READY_MS : READY_AT_LATEST_MS;
         saverOn = saverOnNow();
         zoomButton = device == Device.PAD ? new ZoomButton(context) : null;
+        if (padZoomPrefs != null)
+            zoomTakes = padZoomPrefs.getBoolean(PAD_ZOOM, true);
+        if (zoomButton != null && !zoomTakes)
+            zoomButton.setContentDescription(context.getString(R.string.pad_zoom_panel));
         getHolder().addCallback(this);
         textPaint.setColor(Color.LTGRAY);
         textPaint.setTextAlign(Paint.Align.CENTER);
         java.util.Arrays.fill(pointerOfFinger, -1);
-        relativeTouch = wantsRelativeTouch();
+        touchMode = currentTouchMode();
     }
 
     @Override
@@ -315,6 +379,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             macTouchPrefs.registerOnSharedPreferenceChangeListener(macTouchChanged);
             refreshMacTouchMode();
         }
+        if (padZoomPrefs != null)
+            padZoomPrefs.registerOnSharedPreferenceChangeListener(padZoomChanged);
+        if (islandPrefs != null) {
+            islandPrefs.registerOnSharedPreferenceChangeListener(islandChanged);
+            post(attachCutout);
+        }
         getContext().getContentResolver().registerContentObserver(
                 Settings.Global.getUriFor("low_power"), false, saverObserver);
         if (requestedHz > 0) applyRateNow();
@@ -322,10 +392,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
+        if (mac) cancelContacts(SystemClock.uptimeMillis() * 1000000L);
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
         }
         if (macTouchPrefs != null) macTouchPrefs.unregisterOnSharedPreferenceChangeListener(macTouchChanged);
+        if (padZoomPrefs != null) padZoomPrefs.unregisterOnSharedPreferenceChangeListener(padZoomChanged);
+        if (islandPrefs != null) {
+            islandPrefs.unregisterOnSharedPreferenceChangeListener(islandChanged);
+            post(detachCutout);
+        }
         getContext().getContentResolver().unregisterContentObserver(saverObserver);
         super.onDetachedFromWindow();
     }
@@ -345,8 +421,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
-    /** A new boot: the failure the last one ended with goes. */
-    void clearFailure() {
+    /** A reconnect keeps the current frame baseline unless a failure was covering the panel. */
+    void clearFailure(boolean reset) {
+        if (!reset && !failed) return;
         layerFramesAtBoot = DisplayLink.frames();
         requestedHz = 0;  // the last boot's rate goes with it: the new guest reports its own
         failed = false;
@@ -356,6 +433,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void setLink(PanelLink link) {
+        if (mac && this.link != link) cancelContacts(SystemClock.uptimeMillis() * 1000000L);
         int q;
         synchronized (lock) {
             this.link = link;
@@ -452,6 +530,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         super.onLayout(changed, left, top, right, bottom);
+        if (cutoutView != null) cutoutView.invalidate();
         if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(right - left, bottom - top);
     }
 
@@ -613,7 +692,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             if (routingChanged) {
                 cancelTouches();
-                relativeTouch = wantsRelativeTouch();
+                touchMode = currentTouchMode();
             }
             if (targetChanged) {
                 DisplayLink.surface(this, activeView, activeSurface);
@@ -633,6 +712,73 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         cancelTouches();
         pixelPerfect = enabled;
         syncRotation();
+    }
+
+    /** The cutout the preferences choose (CUTOUT_*); the older Dynamic Island switch when the style is unset. */
+    static int cutoutStyle(SharedPreferences prefs) {
+        String style = prefs.getString(NOTCH_STYLE, null);
+        return "island".equals(style) ? CUTOUT_ISLAND : "notch".equals(style) ? CUTOUT_NOTCH : CUTOUT_OFF;
+    }
+
+    private void refreshDynamicIsland(SharedPreferences prefs) {
+        int style = cutoutStyle(prefs);
+        if (style == cutout) return;
+        cancelTouches();
+        cutout = style;
+        if (cutoutView != null) cutoutView.setVisibility(style == CUTOUT_OFF ? INVISIBLE : VISIBLE);
+        syncRotation();
+    }
+
+    /** Puts the cutout overlay above the panel in its parent, once the panel has one. */
+    private final Runnable attachCutout = () -> {
+        ViewGroup parent = getParent() instanceof ViewGroup ? (ViewGroup) getParent() : null;
+        if (cutoutView == null || parent == null || cutoutView.getParent() != null || !isAttachedToWindow()) return;
+        parent.addView(cutoutView, parent.indexOfChild(this) + 1,
+                new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        cutoutView.setVisibility(cutout == CUTOUT_OFF ? INVISIBLE : VISIBLE);
+        cutoutView.invalidate();
+    };
+
+    /** Takes the overlay out again when the panel leaves its window, after the parent's traversal. */
+    private final Runnable detachCutout = () -> {
+        if (cutoutView == null || isAttachedToWindow() || !(cutoutView.getParent() instanceof ViewGroup)) return;
+        ((ViewGroup) cutoutView.getParent()).removeView(cutoutView);
+    };
+
+    /**
+     * The centre of the camera hole in this view's coordinates, when the window reports a cutout
+     * in its top eighth; null otherwise (no cutout, or before the window has insets).
+     */
+    private float[] punchHole() {
+        // layoutScreen runs on the panel-link reader thread too, where getRootWindowInsets is not
+        // safe to query repeatedly; use the hole the UI thread last cached, refreshing only on it.
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            float[] found = findPunchHole();
+            cachedHole = found;
+            return found;
+        }
+        return cachedHole;
+    }
+
+    /** The camera hole in view coordinates {centerX, centerY, width, height}, null if none. */
+    private float[] findPunchHole() {
+        if (Build.VERSION.SDK_INT < 28) return null;
+        android.view.WindowInsets insets = getRootWindowInsets();
+        android.view.DisplayCutout dc = insets != null ? insets.getDisplayCutout() : null;
+        if (dc == null) return null;
+        int windowH = getRootView().getHeight(), windowW = getRootView().getWidth();
+        int[] at = new int[2];
+        getLocationInWindow(at);
+        for (Rect r : dc.getBoundingRects()) {
+            // Accept the cutout on whichever edge Android reports it: top band in portrait, a side
+            // band in landscape (the phone turned), or the bottom band upside-down.
+            boolean inTop = r.centerY() < windowH / 8f;
+            boolean inBottom = r.centerY() > windowH * 7 / 8f;
+            boolean inSide = r.centerX() < windowW / 8f || r.centerX() > windowW * 7 / 8f;
+            if (inTop || inBottom || inSide)
+                return new float[] {r.centerX() - at[0], r.centerY() - at[1], r.width(), r.height()};
+        }
+        return null;
     }
 
     /** The panel's rectangle, centered in the view. */
@@ -687,7 +833,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             h = height;
         }
         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
-        float left = (width - w) / 2, top = (height - h) / 2;
+        float left = (width - w) / 2, top = (height - h) / 2, bottom = top + h;
         int l, t, r, b;
         synchronized (lock) {
             if (zoomButton != null && zoom > 1f) {
@@ -699,6 +845,78 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 top = h <= height ? (height - h) / 2 : Math.max(height - h, Math.min(0, height / 2f - zoomY * h));
                 zoomX = (width / 2f - left) / w;
                 zoomY = (height / 2f - top) / h;
+            }
+            // Top cutout (phone): the overlay's pill, in this view's coordinates. It is not drawn
+            // with the picture, so it does not depend on the frame or the GPU layer. The notch is
+            // portrait-only (a real iPhone de-emphasizes it in landscape); the Dynamic Island stays,
+            // turning to the camera's side in landscape as the real one does.
+            islandPill.setEmpty();
+            if (cutout != CUTOUT_OFF) {
+                boolean notch = cutout == CUTOUT_NOTCH;
+                float[] hole = punchHole();  // {centerX, centerY, width, height} in view coords, or null
+                if (q == 0 || q == 2) {
+                    // Portrait or upside-down: the cutout is on the guest's top/bottom edge, over the
+                    // camera hole, sized off the panel width. The island floats below the status bar;
+                    // the notch hugs the edge.
+                    float pw = w * (notch ? NOTCH_WIDTH_FRAC : ISLAND_WIDTH_FRAC);
+                    float ph = w * (notch ? NOTCH_HEIGHT_FRAC : ISLAND_HEIGHT_FRAC);
+                    // Use the camera only when the hole rect actually overlaps the panel on the
+                    // expected edge; a side-edge or off-panel camera falls back to the centred
+                    // margin placement so the cutout is not dragged into the guest's middle or a
+                    // corner.
+                    boolean topEdge = hole != null && hole[1] - hole[3] / 2f < top + h * 0.25f
+                            && hole[1] + hole[3] / 2f > top;
+                    boolean bottomEdge = hole != null && hole[1] + hole[3] / 2f > bottom - h * 0.25f
+                            && hole[1] - hole[3] / 2f < bottom;
+                    boolean overlapsX = hole != null && hole[0] + hole[2] / 2f > left
+                            && hole[0] - hole[2] / 2f < left + w;
+                    boolean useHole = (q == 2 ? bottomEdge : topEdge) && overlapsX;
+                    float cx = useHole ? hole[0] : left + w / 2f;
+                    float pillLeft = Math.max(left, Math.min(left + w - pw, cx - pw / 2f));
+                    if (q == 2) {  // upside-down: the camera is at the bottom
+                        float pillBottom = bottom - w * ISLAND_MARGIN_FRAC;
+                        if (!notch && useHole) {
+                            // Centre the pill on the hole so both its edges are covered.
+                            pillBottom = hole[1] + ph / 2f;
+                            pillBottom = Math.min(bottom, Math.max(top + ph, pillBottom));
+                        }
+                        islandPill.set(pillLeft, notch ? bottom - ph : pillBottom - ph, pillLeft + pw, notch ? bottom : pillBottom);
+                    } else {
+                        float pillTop = top + w * ISLAND_MARGIN_FRAC;
+                        if (!notch && useHole) {
+                            // Centre the pill on the hole so both its edges are covered.
+                            pillTop = hole[1] - ph / 2f;
+                            pillTop = Math.max(top, Math.min(top + h - ph, pillTop));
+                        }
+                        islandPill.set(pillLeft, notch ? top : pillTop, pillLeft + pw, (notch ? top : pillTop) + ph);
+                    }
+                    cutoutQuadrant = q;
+                } else {
+                    // Landscape: the island rotates to the guest's top edge (centred on the panel,
+                    // portrait pill size); the notch is a HARDWARE cutout at the camera's side edge —
+                    // it stays over the physical hole, which Android now reports on a side edge.
+                    if (notch) {
+                        float pw = h * NOTCH_HEIGHT_FRAC, ph = h * NOTCH_WIDTH_FRAC;  // rotated 90°
+                        float cy = hole != null ? hole[1] : top + h / 2f;  // centre on the hole vertically
+                        boolean leftEdge = q == 1;  // camera side
+                        float sideX = leftEdge ? left : left + w - pw;
+                        if (hole != null) {
+                            // The hole's centre along the panel's vertical axis, mapped from the
+                            // window's side-edge cutout. Left edge in landscape = top in portrait.
+                            float along = leftEdge ? hole[1] : hole[1];
+                            cy = Math.max(top + ph / 2f, Math.min(top + h - ph / 2f, along));
+                        }
+                        float pillTop = Math.max(top, Math.min(top + h - ph, cy - ph / 2f));
+                        islandPill.set(sideX, pillTop, sideX + pw, pillTop + ph);
+                    } else {
+                        // Island: top-centre of the panel, portrait pill size (sized off the height).
+                        float pw = h * ISLAND_WIDTH_FRAC, ph = h * ISLAND_HEIGHT_FRAC;
+                        float pillLeft = left + (w - pw) / 2f;
+                        islandPill.set(pillLeft, top + h * ISLAND_MARGIN_FRAC, pillLeft + pw,
+                                top + h * ISLAND_MARGIN_FRAC + ph);
+                    }
+                    cutoutQuadrant = q;
+                }
             }
             l = Math.round(left);
             t = Math.round(top);
@@ -717,6 +935,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             outline.rewind();
             if (watch) outline.addRoundRect(screen, (r - l) * WATCH_CORNER, (r - l) * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
+        if (cutoutView != null) cutoutView.postInvalidate();
         pixelScale = panelWidth > 0 ? (r - l) / (float) panelWidth : 0;
         placeLayer();
         Runnable told = onLayout;
@@ -729,6 +948,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * no touch reaches it.
      */
     void pose(android.graphics.Matrix m, boolean away) {
+        if (!hasPoseSource) hasPoseSource = true;
         boolean hidden;
         synchronized (lock) {
             boolean was = this.away;
@@ -751,24 +971,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return DisplayLink.frames() == layerFramesAtBoot;
     }
 
-    private boolean wantsRelativeTouch() {
-        return macTouchPrefs != null && (externalHolder != null || macTouchPrefs.getBoolean(MAC_TRACKPAD, false));
+    private MacTouchMode currentTouchMode() {
+        if (!mac) return MacTouchMode.TOUCHSCREEN;
+        return externalHolder != null ? MacTouchMode.TRACKPAD : MacTouchMode.get(macTouchPrefs);
     }
 
     private void refreshMacTouchMode() {
-        boolean relative = wantsRelativeTouch();
-        if (relative == relativeTouch) return;
+        MacTouchMode mode = currentTouchMode();
+        if (mode == touchMode) return;
         cancelContacts(SystemClock.uptimeMillis() * 1000000L);
-        relativeTouch = relative;
+        touchMode = mode;
     }
 
     /** Cancel contacts in the mode in which they began. Leave an independent mouse drag alone. */
     private void cancelContacts(long now) {
         endFling();
+        if (menuBar != null) menuBar.cancel();
+        if (touchMouse != null) touchMouse.cancel(now);
         if (link == null) return;
         for (int f = 0; f < MAX_FINGERS; f++) {
             if (pointerOfFinger[f] < 0) continue;  // free, or the back gesture's own
-            link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f], relativeTouch);
+            link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f], touchMode != MacTouchMode.TOUCHSCREEN);
             pointerOfFinger[f] = -1;
         }
         if (stylusPointerId >= 0) {
@@ -1016,6 +1239,52 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return all;
     }
 
+    /**
+     * The phone's cutout, drawn above the panel by its parent (the window), not by the panel: it is
+     * always there while the style is on, whatever the frame or GPU layer draws, and it takes no touches.
+     */
+    private final class CutoutView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF pill = new RectF();
+
+        CutoutView(Context context) {
+            super(context);
+            setClickable(false);
+            setFocusable(false);
+            setVisibility(INVISIBLE);
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            synchronized (lock) {
+                if (islandPill.isEmpty()) return;
+                pill.set(islandPill);
+            }
+            // The pill is in the panel's coordinates; the panel and this view share the parent's origin.
+            c.translate(PanelView.this.getLeft() - getLeft(), PanelView.this.getTop() - getTop());
+            float r = pill.height() / 2f;
+            if (cutout == CUTOUT_NOTCH) {
+                boolean landscape = (cutoutQuadrant & 1) != 0;
+                r = (landscape ? pill.width() : pill.height()) * NOTCH_CORNER;
+                c.drawRoundRect(pill, r, r, islandPaint);
+                if (landscape) {
+                    // On the camera's side edge: the corner toward the screen's bezel is square; the
+                    // outward-facing side is rounded, matching the portrait notch's bottom corners.
+                    if ((cutoutQuadrant & 1) != 0 && cutoutQuadrant == 1) c.drawRect(pill.left, pill.top, pill.left + r, pill.bottom, islandPaint);
+                    else c.drawRect(pill.right - r, pill.top, pill.right, pill.bottom, islandPaint);
+                } else if (cutoutQuadrant == 2) {
+                    // Upside-down: the notch sits at the bottom edge, so square the BOTTOM corners.
+                    c.drawRect(pill.left, pill.bottom - r, pill.right, pill.bottom, islandPaint);
+                } else {
+                    // Portrait: the notch sits at the top edge, so square the TOP corners.
+                    c.drawRect(pill.left, pill.top, pill.right, pill.top + r, islandPaint);
+                }
+            } else {
+                c.drawRoundRect(pill, r, r, islandPaint);
+            }
+        }
+    }
+
     private final class ZoomButton extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -1023,11 +1292,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             super(context);
             setVisibility(INVISIBLE);
             setContentDescription(context.getString(R.string.pad_zoom_guest));
-            setOnClickListener(v -> {
-                zoomTakes = !zoomTakes;
-                setContentDescription(context.getString(zoomTakes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel));
-                invalidate();
-            });
+            setOnClickListener(v -> setZoomTakes(!zoomTakes));
         }
 
         @Override
@@ -1053,6 +1318,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             c.drawLine(cx + lens * k, cy + lens * k, cx + lens * k + r * 0.3f, cy + lens * k + r * 0.3f, paint);
             c.drawLine(cx - lens * 0.5f, cy, cx + lens * 0.5f, cy, paint);
             if (zoomTakes) c.drawLine(cx, cy - lens * 0.5f, cx, cy + lens * 0.5f, paint);
+        }
+    }
+
+    /** Whether two fingers zoom the view (true) or reach iPadOS as a pinch (false). Persisted. */
+    private void setZoomTakes(boolean takes) {
+        if (padZoomPrefs != null) padZoomPrefs.edit().putBoolean(PAD_ZOOM, takes).apply();
+        // The preference listener applies the change (and keeps a second live view in step);
+        // with no prefs it is applied here at once.
+        if (padZoomPrefs == null) applyZoomTakes(takes);
+    }
+
+    /** Applies the zoom routing on the main thread: the gesture reads zoomTakes there. */
+    private void applyZoomTakes(boolean takes) {
+        if (zoomTakes == takes) return;
+        zoomTakes = takes;
+        if (!takes) zooming = false;  // a gesture the view held ends: the next is iPadOS's
+        if (zoomButton != null) {
+            zoomButton.setContentDescription(getContext().getString(takes ? R.string.pad_zoom_guest : R.string.pad_zoom_panel));
+            zoomButton.invalidate();
         }
     }
 
@@ -1082,6 +1366,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float x0 = e.getX(0), y0 = e.getY(0), x1 = e.getX(1), y1 = e.getY(1);
         float span = (float) Math.hypot(x1 - x0, y1 - y0), mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
         int width = getWidth(), height = getHeight();
+        boolean reset = false;
         synchronized (lock) {
             if (zoomSpan <= 0 || screen.isEmpty()) {
                 zoomSpan = Math.max(1f, span);
@@ -1093,10 +1378,23 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             float to = Math.max(1f, Math.min(ZOOM_MOST, zoomFrom * span / zoomSpan));
             float w = screen.width() / zoom * to, h = screen.height() / zoom * to;
             zoom = to;
-            // The point that was between the fingers is between them still.
+            // The point that was between the fingers is between them still: the midpoint's travel pans.
             zoomX = (width / 2f - (mx - zoomAtX * w)) / w;
             zoomY = (height / 2f - (my - zoomAtY * h)) / h;
+            // No side of the view goes empty that the panel could fill: the pan is bounded as
+            // layoutScreen bounds it, so a fling cannot push the panel's edge past the view's.
+            zoomX = w <= width ? 0.5f : Math.max(width / (2f * w), Math.min(1f - width / (2f * w), zoomX));
+            zoomY = h <= height ? 0.5f : Math.max(height / (2f * h), Math.min(1f - height / (2f * h), zoomY));
+            // Anchor on the view as clamped, so the next move pans from where the panel stands:
+            // a drag back from past the edge is not held by the overshoot.
+            zoomAtX = (mx - (width / 2f - zoomX * w)) / w;
+            zoomAtY = (my - (height / 2f - zoomY * h)) / h;
+            if (to <= 1f) {  // back to whole: centre it again so no pan strands it off-screen
+                zoomX = zoomY = 0.5f;
+                reset = true;
+            }
         }
+        if (reset) cancelTouches();  // a settled view is a fresh surface for the next touch
         layoutScreen(width, height);
         draw();
         return true;
@@ -1257,26 +1555,33 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- the link (its reader thread) ----
 
+    private boolean skipLinkFrame() {
+        if (!DisplayLink.onScreen(this)) return false;
+        boolean hadFrame;
+        synchronized (lock) {
+            hadFrame = frame != null;
+            frame = null;
+            ++linkFrames;
+        }
+        if (hadFrame) draw();
+        return true;
+    }
+
     @Override
     public boolean onFrame(int width, int height, ByteBuffer pixels) {
-        if (DisplayLink.onScreen(this)) {
-            boolean hadFrame;
+        if (skipLinkFrame()) return false;
+        boolean resized = false;
+        // Keep a bitmap immutable until the canvas that references it is posted.
+        synchronized (drawLock) {
+            if (skipLinkFrame()) return false; // GPU may have taken over while waiting
             synchronized (lock) {
-                hadFrame = frame != null;
-                frame = null;
+                if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
+                    frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    resized = true;
+                }
+                frame.copyPixelsFromBuffer(pixels);
                 ++linkFrames;
             }
-            if (hadFrame) draw();
-            return false;
-        }
-        boolean resized = false;
-        synchronized (lock) {
-            if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
-                frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                resized = true;
-            }
-            frame.copyPixelsFromBuffer(pixels);
-            ++linkFrames;
         }
         if (resized) {
             int lw, lh;
@@ -1346,6 +1651,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         DisplayLink.cursorPos(this, x, y, w, h, panelW, panelH, visible);
         if (cpu) draw();
+    }
+
+    private int guestBrightness = -1;  // main thread
+    private BootStats guestBrightnessBoot;  // boot that supplied guestBrightness; main thread
+
+    void applyBrightness(Activity a) {
+        WindowBrightness.apply(a, guestBrightness);
+    }
+
+    @Override
+    public void onBrightness(PanelLink source, int percent) {
+        post(() -> {
+            BootStats boot;
+            synchronized (lock) {
+                if (link != source) return;
+                boot = stats;
+            }
+            guestBrightnessBoot = boot;
+            guestBrightness = percent;
+            if (getContext() instanceof Activity) applyBrightness((Activity) getContext());
+        });
     }
 
     @Override
@@ -1477,6 +1803,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (!isConnected) cursorVisible = false;
             if (wasUp) downSince = now;
         }
+        // Keep the last guest level across brief panel reconnects; a fresh IDPW updates it.
+        // Clearing to -1 here forced Settings prefs / window back to a stale KEY mid-boot.
         if (previous != null) removeCallbacks(previous);
         if (isConnected) {
             int q;
@@ -1486,6 +1814,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (!isConnected) {
             DisplayLink.cursorPos(this, 0, 0, 0, 0, 0, 0, false);
+            // A deferred tap belongs to this connection. Don't complete
+            // it on the next desktop if the finger is still down.
+            if (mac) post(() -> {
+                synchronized (lock) {
+                    if (source != link || connected) return;
+                }
+                cancelContacts(SystemClock.uptimeMillis() * 1000000L);
+            });
             java.util.Arrays.fill(pointerOfFinger, -1);
             stylusPointerId = -1;
             mouseHasLast = false;
@@ -1588,11 +1924,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /** When a touch sample was taken, on the monotonic clock: what iOS takes a finger's speed from. */
-    private static long timeOf(MotionEvent e) {
+    static long timeOf(MotionEvent e) {
         return android.os.Build.VERSION.SDK_INT >= 34 ? e.getEventTimeNanos() : e.getEventTime() * 1000000L;
     }
 
-    private static long timeOf(MotionEvent e, int h) {
+    static long timeOf(MotionEvent e, int h) {
         return android.os.Build.VERSION.SDK_INT >= 34 ? e.getHistoricalEventTimeNanos(h) : e.getHistoricalEventTime(h) * 1000000L;
     }
 
@@ -1626,14 +1962,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    /** Maps Android view coordinates (px, py) into iOS portrait panel coordinates [0..1]x[0..1]. */
-    private boolean mapToPanel(float px, float py, float[] out) {
+    /** Maps each sample directly into this finger's portrait panel coordinates. */
+    private void send(long nanos, int finger, int phase, float px, float py) {
         float u, v;
         int q;
         synchronized (lock) {
             if (mac && externalHolder != null) {
                 int vw = getWidth(), vh = getHeight();
-                if (vw <= 0 || vh <= 0) return false;
+                if (vw <= 0 || vh <= 0) return;
                 float panelAspect = screen.width() > 0 && screen.height() > 0
                         ? screen.width() / screen.height() : defaultAspect;
                 u = clamp01(ExternalTrackpad.normalizeX(px, vw, vh, panelAspect));
@@ -1647,20 +1983,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
         }
         switch (q & 3) {
-            case 1:  out[0] = 1f - v; out[1] = u;      break;
-            case 2:  out[0] = 1f - u; out[1] = 1f - v; break;
-            case 3:  out[0] = v;      out[1] = 1f - u; break;
-            default: out[0] = u;      out[1] = v;      break;
+            case 1:  fingerX[finger] = 1f - v; fingerY[finger] = u;      break;
+            case 2:  fingerX[finger] = 1f - u; fingerY[finger] = 1f - v; break;
+            case 3:  fingerX[finger] = v;      fingerY[finger] = 1f - u; break;
+            default: fingerX[finger] = u;      fingerY[finger] = v;      break;
         }
-        return true;
-    }
-
-    private void send(long nanos, int finger, int phase, float px, float py) {
-        float[] pt = new float[2];
-        if (!mapToPanel(px, py, pt)) return;
-        fingerX[finger] = pt[0];
-        fingerY[finger] = pt[1];
-        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], relativeTouch);
+        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], touchMode != MacTouchMode.TOUCHSCREEN);
     }
 
     // ---- Android's back ----
@@ -1862,9 +2190,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /** Routes physical mouse and PC trackpad MotionEvents in macOS mode to host pointer/scroll packets. */
-    boolean handleMouseEvent(MotionEvent e, int viewW, int viewH) {
+    boolean handleMouseEvent(MotionEvent e, int viewW, int viewH, boolean fromExternal) {
         if (!mac || link == null || !isMouseEvent(e)) return false;
         int action = e.getActionMasked();
+        if (touchMode == MacTouchMode.MOUSE) {
+            if (action != MotionEvent.ACTION_HOVER_EXIT) {
+                menuBar.cancel();
+                if (touchMouse.active()) cancelContacts(timeOf(e));
+            }
+        } else menuBar.restore();
         synchronized (lock) {
             if (splashStart != 0) {
                 if (up(SystemClock.uptimeMillis()) && splashFade == 0 && action == MotionEvent.ACTION_DOWN) {
@@ -1896,7 +2230,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             float vy = e.getAxisValue(MotionEvent.AXIS_VSCROLL);
             float hx = e.getAxisValue(MotionEvent.AXIS_HSCROLL);
             if (vy != 0f || hx != 0f) {
-                float sign = naturalScroll ? -1f : 1f;
+                // A wheel may arrive before the first hover, or after a
+                // trackpad moved the guest cursor. The wheel packet itself
+                // has no position. Do not turn a relative pad into a mouse
+                // or release a held button on a buttonless scroll event.
+                if (e.isFromSource(InputDevice.SOURCE_MOUSE)
+                        && e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
+                    // A relative device or a different panel can move the
+                    // guest cursor without changing our last mouse position.
+                    mouseHasLast = false;
+                    updateMousePointer(e, viewW, viewH, fromExternal, mouseButtons);
+                }
+                // Android reports positive up/right. On the Mac pointer service
+                // positive wheel events advance the document down/right.
+                float sign = naturalScroll ? 1f : -1f;
                 link.wheel(vy * 3.0f * sign, -hx * 3.0f * sign);
             }
             return true;
@@ -1913,22 +2260,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             }
             return true;
         }
+        updateMousePointer(e, viewW, viewH, fromExternal, mouseButtonMask(e));
+        return true;
+    }
+
+    private void updateMousePointer(MotionEvent e, int viewW, int viewH, boolean fromExternal, int buttons) {
         float x = e.getX(), y = e.getY();
-        int buttons = mouseButtonMask(e);
+        if (!Float.isFinite(x) || !Float.isFinite(y)) return;
         float nx, ny;
         synchronized (lock) {
-            if (!screen.isEmpty() && screen.width() > 0 && screen.height() > 0) {
-                nx = (x - screen.left) / screen.width();
-                ny = (y - screen.top) / screen.height();
-            } else if (viewW > 0 && viewH > 0) {
-                nx = x / viewW;
-                ny = y / viewH;
-            } else {
-                return true;
-            }
+            if (!ExternalTrackpad.normalizeMouse(x, y, viewW, viewH,
+                    externalHolder != null, fromExternal,
+                    screen.left, screen.top, screen.width(), screen.height(), mousePosition)) return;
+            nx = mousePosition[0];
+            ny = mousePosition[1];
         }
-        nx = Math.max(0f, Math.min(1f, nx));
-        ny = Math.max(0f, Math.min(1f, ny));
         if (!mouseHasLast || nx != mouseLastX || ny != mouseLastY || buttons != mouseButtons) {
             mouseLastX = nx;
             mouseLastY = ny;
@@ -1936,7 +2282,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             mouseButtons = buttons;
             link.pointer(timeOf(e), buttons, PanelLink.POINTER_ABSOLUTE, nx, ny);
         }
-        return true;
     }
 
     @Override
@@ -1948,7 +2293,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 || action == MotionEvent.ACTION_HOVER_EXIT
                 || action == MotionEvent.ACTION_BUTTON_PRESS
                 || action == MotionEvent.ACTION_BUTTON_RELEASE) {
-            if (handleMouseEvent(e, getWidth(), getHeight())) return true;
+            if (handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
         }
         return super.onGenericMotionEvent(e);
     }
@@ -2013,7 +2358,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (link == null || mac || !showsIos()) return super.onHoverEvent(e);
         if (e.getPointerCount() <= 0 || !isStylus(e, 0)) return super.onHoverEvent(e);
         android.graphics.Matrix back = null;
-        if (canPose()) {
+        if (hasPoseSource && canPose()) {
             synchronized (lock) {
                 if (away) return true;
                 if (posed) back = new android.graphics.Matrix(poseBack);
@@ -2045,10 +2390,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
-        if (mac && handleMouseEvent(e, getWidth(), getHeight())) return true;
+        // Each sample of a touch as the screen reports it, not gathered into Android's frames:
+        // a frame's batch is handed over as the frame begins, so every move waited for the next
+        // frame before iOS could have it, up to a whole refresh, and iOS's own beat found the
+        // newest sample that much older.
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);
+        if (mac && handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
+        if (mac && e.getActionMasked() == MotionEvent.ACTION_DOWN) mouseHasLast = false;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
-        if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
+        if (hasPoseSource && canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
             synchronized (lock) {
                 if (away) return true;
                 if (posed) back = new android.graphics.Matrix(poseBack);
@@ -2093,6 +2444,31 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (zoomButton != null && zoomTouch(e)) return true;
         trackScroll(e);
+        if (menuBar != null && touchMode != MacTouchMode.TRACKPAD) {
+            if (action == MotionEvent.ACTION_DOWN) {
+                synchronized (lock) {
+                    if (mouseButtons == 0 && menuBar.begin(e, screen, link)) return true;
+                }
+            } else if (menuBar.follow(e)) return true;
+        }
+        sendDirect(e);
+        return true;
+    }
+
+    private void sendDirect(MotionEvent e) {
+        if (touchMode != MacTouchMode.MOUSE) {
+            sendContacts(e);
+        } else if (mouseButtons == 0) {
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                synchronized (lock) {
+                    touchMouse.start(e, screen, link);
+                }
+            } else touchMouse.follow(e);
+        }
+    }
+
+    private void sendContacts(MotionEvent e) {
+        int action = e.getActionMasked();
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
@@ -2170,6 +2546,5 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             default:
                 break;
         }
-        return true;
     }
 }

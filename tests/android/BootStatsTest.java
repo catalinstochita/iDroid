@@ -52,18 +52,47 @@ public class BootStatsTest {
 
     public static void main(String[] args) {
         slowBoot();
+        java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                "--sileo", "--guest-env", "VALUE=--tweaks", "--tweaks", "--gpu", "@host",
+                "/bin/example", "--sileo"));
+        if (!filtered.equals(java.util.Arrays.asList("--guest-env", "VALUE=--tweaks",
+                "--gpu", "@host", "/bin/example", "--sileo")))
+            throw new AssertionError("phone-only flags must not leak to iPad or consume option values");
+        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--pacga-trap"}) {
+            filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                    flag, "--sileo", "--tweaks", "--gpu", "@host"));
+            if (!filtered.equals(java.util.Arrays.asList(flag, "--gpu", "@host")))
+                throw new AssertionError("package flags after " + flag + " must be removed");
+        }
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--root", "dir", "--gpu", "@host")))
             throw new AssertionError("GPU host");
-        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--no-qos-nice", "--gpu", "@host")))
-            throw new AssertionError("GPU host after a flag without a value");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--gpu", "@host")))
+            throw new AssertionError("GPU after package flag");
+        if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
+            throw new AssertionError("GPU after tweak flag");
+        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder"}) {
+            if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
+            if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))
+                throw new AssertionError("GPU host after " + flag);
+            if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--only", flag, "--gpu", "@host")))
+                throw new AssertionError("GPU host after value " + flag);
+            for (String[] command : new String[][]{
+                    {"ikernel", flag, "--only", "--gpu", "--refresh", "60"},
+                    {"ikernel", "--only", flag, "/bin/example", "--gpu", "socket"},
+                    {"ikernel", flag, "/bin/example", "--gpu", "socket"},
+                    {"ikernel", "--gpu", "@host", flag, "--gpu", ""}
+            }) {
+                if (BootStats.requestsGpu(java.util.Arrays.asList(command)))
+                    throw new AssertionError("CPU mode with " + flag);
+            }
+        }
+        for (String opt : new String[]{"--gpu", "--serial", "--only", null}) {
+            if (BootStats.optionWidth(opt) != 2) throw new AssertionError("expected width 2 for " + opt);
+        }
         for (String[] command : new String[][]{
-                {"ikernel", "--no-qos-nice", "--only", "--gpu", "--refresh", "60"},
-                {"ikernel", "--only", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
-                {"ikernel", "--no-qos-nice", "/bin/example", "--gpu", "socket"},
                 {"ikernel", "--root", "dir", "/bin/example", "--gpu", "socket"},
                 {"ikernel", "--only", "--gpu", "--refresh", "60"},
                 {"ikernel", "--gpu-not", "camera", "--gpu-record", "file"},
-                {"ikernel", "--gpu", "@host", "--no-qos-nice", "--gpu", ""},
                 {"ikernel", "--gpu"},
                 {"ikernel", "--gpu", ""}
         }) {

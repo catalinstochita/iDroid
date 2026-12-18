@@ -60,12 +60,12 @@ section "firmware and links that did not come up"
 grep -aE '^ikernel: cannot load .*: errno [0-9]+$' "$L" | sed -E 's/^ikernel: //' | count 10
 grep -aE '^ikernel: (no IOKit registry at|out of memory entries|fatal:)' "$L" |
   sed -E 's/^ikernel: //' | count 10
-grep -aE '^ikernel: (panel|audio|volume|torch|battery) link: ' "$L" |
+grep -aE '^ikernel: (panel|audio|volume|torch|battery|wifi) link: ' "$L" |
   sed -E 's/^ikernel: //' | count 10
 
 section "totals"
 printf 'crashes %s  aborts %s  host SIGKILL reports %s  reported faults %s\n' \
-  "$(grep -acE '^ikernel: guest [a-z]+ .*pc 0x' "$L" || true)" \
+  "$(grep -acE '^ikernel: guest .* pid [0-9]+\): signal .* pc ' "$L" || true)" \
   "$(grep -acE '^ikernel: abort_with_payload' "$L" || true)" \
   "$(grep -acE 'ended without notice: host signal 9$' "$L" || true)" \
   "$(grep -acE '^ikernel: os_fault_with_payload' "$L" || true)"

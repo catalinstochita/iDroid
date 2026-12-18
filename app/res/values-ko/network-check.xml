@@ -25,4 +25,7 @@
     <string name="net_skipped">검사 안 함</string>
     <string name="net_http">연결됨, 서버가 2xx가 아닌 상태를 반환함</string>
     <string name="net_tls">TLS 또는 인증서 오류</string>
+    <string name="net_context">VPN · %1$s\n비공개 DNS · %2$s</string>
+    <string name="net_enabled">켜짐</string>
+    <string name="net_disabled">꺼짐</string>
 </resources>

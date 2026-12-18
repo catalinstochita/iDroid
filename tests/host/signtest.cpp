@@ -355,6 +355,23 @@ int main() {
     unlink(p.c_str());
   }
 
+  // Check both encodings of the optional app group used by the host installer.
+  {
+    uint8_t *xml = nullptr, *der = nullptr;
+    size_t xml_len = 0, der_len = 0;
+    AdhocPlistVal *from_xml = nullptr, *from_der = nullptr;
+    check(adhoc_app_entitlements_with_group("IDROIDAPPS", "dev.demo.widget", "group.dev.demo",
+                                           &xml, &xml_len, &der, &der_len) &&
+              adhoc_plist_parse_xml(xml, xml_len, &from_xml) &&
+              adhoc_plist_parse_der(der, der_len, &from_der) &&
+              adhoc_plist_equal(from_xml, from_der),
+          "shared app group matches in XML and DER");
+    adhoc_plist_free(from_xml);
+    adhoc_plist_free(from_der);
+    free(xml);
+    free(der);
+  }
+
   // 2b. An app's entitlements, and a main executable signed with them and a team
   {
     uint8_t *xml = nullptr, *der = nullptr;

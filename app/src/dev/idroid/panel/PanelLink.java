@@ -2,6 +2,9 @@
 
 package dev.idroid.panel;
 
+import android.os.Process;
+import android.os.SystemClock;
+
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -44,7 +47,7 @@ final class PanelLink {
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
     static final int USAGE_RETURN = 0x28;  // Keyboard Return (Enter)
     /** HID consumer page usages of the phone's buttons. */
-    static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
+    static final int USAGE_POWER = VolumeKeys.POWER;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
     static final int USAGE_HOME = 0x40;
     // Media keys of the consumer page (HID Usage Tables, 15).
@@ -56,6 +59,7 @@ final class PanelLink {
         boolean onFrame(int width, int height, ByteBuffer pixels);
         /** Power and maximum refresh rate from the same display notification. */
         void onPower(PanelLink source, boolean on, int hz);
+        void onBrightness(PanelLink source, int percent);
         void onConnection(PanelLink source, boolean connected);
         default void onCursorImage(int width, int height, ByteBuffer pixels) {}
         default void onCursorPos(int x, int y, int w, int h, int panelW, int panelH, boolean visible) {}
@@ -67,6 +71,7 @@ final class PanelLink {
     private volatile int displayQuarterTurns;
     private final Object queueLock = new Object();
     private final PanelOutbox outbox = new PanelOutbox();
+    private long macTextUntil;
     private volatile boolean running = true;
     private boolean started;
     private File path;
@@ -154,7 +159,11 @@ final class PanelLink {
             }
         }
         if (refresh) sensors.refreshOrientation();
-        sendInput(true, nanos, packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            outbox.enqueueTouch(nanos, trackpad ? TRACKPAD : TOUCH, finger, phase, x, y);
+            queueLock.notify();
+        }
     }
 
     /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
@@ -213,11 +222,45 @@ final class PanelLink {
     }
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
-    void tapReturn() {
+    void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
-        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
+        pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
         send(pair);
+    }
+
+    void tapReturn() {
+        keyPair(PAGE_KEYBOARD, USAGE_RETURN, true, USAGE_RETURN, false);
+    }
+
+    /** A complete IME commit or nothing. Never split the chord for a code point. */
+    boolean macText(String text) {
+        // CRLF is one line break. Check the queue limit after normalizing it.
+        if (text.length() > 512 || !MacKeyMap.canTypeText(text)) return false;
+        text = text.replace("\r\n", "\n");
+        synchronized (queueLock) {
+            if (!running || socket == null) return false;
+            if (text.length() > 256 - outbox.textPending()) return false;
+            for (int i = 0; i < text.length(); i++) {
+                int[] keys = MacKeyMap.textKeys(text.charAt(i));
+                ByteBuffer packet = ByteBuffer.allocate(keys.length * 20).order(ByteOrder.LITTLE_ENDIAN);
+                for (int k : keys)
+                    packet.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
+                outbox.enqueueText(packet.array(), keys[0] == MacKeyMap.HID_LALT);
+            }
+            queueLock.notify();
+            return true;
+        }
+    }
+
+    boolean macTextBusy() {
+        synchronized (queueLock) {
+            return outbox.textPending() != 0 || SystemClock.uptimeMillis() < macTextUntil;
+        }
+    }
+
+    void cancelMacText() {
+        synchronized (queueLock) { outbox.cancelText(); }
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
@@ -287,6 +330,7 @@ final class PanelLink {
         // concurrent handoff can drop the cache without interrupting this read.
         frameBuffer = pixels;
         in.readFully(pixels.array(), 0, size);
+        if (!running) return;
         pixels.rewind();
         if (!listener.onFrame(width, height, pixels)) releaseFrameBuffer();
     }
@@ -294,9 +338,11 @@ final class PanelLink {
     private void readLoop() {
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
+        int attempt = 0;
         while (running) {
             boolean notified = false;
             try (HostSocket s = HostSocket.connect(path)) {
+                attempt = 0;
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     synchronized (queueLock) {
@@ -313,12 +359,25 @@ final class PanelLink {
                 listener.onConnection(this, true);
                 notified = true;
                 DataInputStream in = new DataInputStream(s.getInputStream());
+                int power = -1, rate = -1, percent = -1;
                 while (running) {
                     in.readFully(header);
+                    // stop() can retire this reader during a read. Don't allocate a
+                    // picture for a retired link, or dispatch pixels it just finished.
+                    if (!running) return;
                     ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
-                        listener.onPower(this, a != 0, b);
+                        if (a != power || b != rate) {
+                            power = a;
+                            rate = b;
+                            listener.onPower(this, a != 0, b);
+                        }
+                        int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;
+                        if (level != percent) {
+                            percent = level;
+                            listener.onBrightness(this, level);
+                        }
                     } else if (magic == SENSOR_RATE) {
                         sensors.rate(a, b);
                     } else if (magic == FRAME && a > 0 && b > 0 && a <= 8192 && b <= 8192) {
@@ -329,6 +388,7 @@ final class PanelLink {
                             cursorPixels = ByteBuffer.allocate(size);
                         }
                         in.readFully(cursorPixels.array(), 0, size);
+                        if (!running) return;
                         cursorPixels.rewind();
                         listener.onCursorImage(a, b, cursorPixels);
                     } else if (magic == CURSOR_POS) {
@@ -358,7 +418,7 @@ final class PanelLink {
                 if (notified) listener.onConnection(this, false);
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
                 return;
             }
@@ -366,9 +426,17 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        } catch (SecurityException | IllegalArgumentException ignored) {
+        }
         byte[] batch = new byte[1024];
+        long lastInput = 0;
+        PanelOutbox.Text previous = PanelOutbox.Text.NONE;
         while (true) {
             int len;
+            boolean input;
+            PanelOutbox.Text text;
             HostSocket s;
             synchronized (queueLock) {
                 while (running && (socket == null || outbox.isEmpty())) {
@@ -383,16 +451,38 @@ final class PanelLink {
                     if (!running) return;
                     continue;
                 }
+                // Wait before dequeue so focus loss can still cancel the text.
+                input = outbox.hasInput();
+                text = outbox.nextText();
+                int gap = text.delayFrom(previous);
+                if (input && gap != 0) {
+                    long delay = lastInput + gap - SystemClock.uptimeMillis();
+                    if (delay > 0) {
+                        try { queueLock.wait(delay); }
+                        catch (InterruptedException e) { return; }
+                        continue;
+                    }
+                }
                 len = outbox.drainBatch(batch);
+                // Don't switch the layout back while the final chord is in flight.
+                if (text != PanelOutbox.Text.NONE) macTextUntil = Long.MAX_VALUE;
             }
             if (len == 0) continue;
             try {
                 OutputStream out = s.getOutputStream();
                 out.write(batch, 0, len);
                 out.flush();
+                if (input) {
+                    previous = text;
+                    lastInput = SystemClock.uptimeMillis();
+                }
             } catch (IOException e) {
                 if (!running) return;
                 // The reader notices the broken connection and reconnects.
+            } finally {
+                if (text != PanelOutbox.Text.NONE) {
+                    synchronized (queueLock) { macTextUntil = SystemClock.uptimeMillis() + 240; }
+                }
             }
         }
     }

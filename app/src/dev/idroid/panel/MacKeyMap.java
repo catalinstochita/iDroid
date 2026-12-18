@@ -3,8 +3,9 @@
 package dev.idroid.panel;
 
 /**
- * Pure USB HID Keyboard/Keypad usage page (0x07) mapping for Android KeyCodes and Linux evdev
- * scan codes, kept free of Android framework imports so host-side unit tests run directly.
+ * Pure USB HID Keyboard/Keypad usage page (0x07) mapping for Android KeyCodes, Linux evdev
+ * scan codes and typed characters, kept free of Android framework imports so host-side unit
+ * tests run directly.
  */
 final class MacKeyMap {
     static final int HID_RETURN = 0x28;
@@ -59,6 +60,43 @@ final class MacKeyMap {
 
     static boolean isModifier(int usage) {
         return usage >= HID_LCTRL && usage <= HID_RGUI;
+    }
+
+    // Terminal can consume the UTF-16 halves of a supplementary character
+    // separately and silently drop them. Validate the entire commit first.
+    private static boolean canType(int c) {
+        return c == '\r' || c == '\n' || c == '\t' ||
+                (Character.isBmpCodePoint(c) && !Character.isSurrogate((char) c) && !Character.isISOControl(c));
+    }
+
+    // Unicode Hex Input has US key positions. Layout-specific keys (e.g.
+    // Cyrillic) and multi-character IME commits are never a single shortcut.
+    static boolean canTypeShortcut(CharSequence text) {
+        return text.length() == 1 && text.charAt(0) < 128 && charKey(text.charAt(0)) != 0;
+    }
+
+    static boolean canTypeText(CharSequence text) {
+        for (int i = 0; i < text.length(); i++)
+            if (!canType(text.charAt(i))) return false;
+        return true;
+    }
+
+    // Use the same path for all printable BMP characters to keep WebKit
+    // selection changes ordered. Positive usages are presses, negative releases.
+    static int[] textKeys(int c) {
+        if (!canType(c)) return null;
+        if (c == '\n' || c == '\r') return new int[]{HID_RETURN, -HID_RETURN};
+        if (c == '\t') return new int[]{HID_TAB, -HID_TAB};
+        int[] keys = new int[10];
+        int i = 0;
+        keys[i++] = HID_LALT;
+        for (int shift = 12; shift >= 0; shift -= 4) {
+            int usage = charKey(Character.forDigit((c >>> shift) & 15, 16));
+            keys[i++] = usage;
+            keys[i++] = -usage;
+        }
+        keys[i] = -HID_LALT;
+        return keys;
     }
 
     static int swapAltCmdUsage(int usage) {
@@ -164,6 +202,86 @@ final class MacKeyMap {
             case 70: return HID_SCROLL_LOCK;         // KEY_SCROLLLOCK
             case 119: return HID_PAUSE;              // KEY_PAUSE
             case 110: return HID_INSERT;             // KEY_INSERT
+            default: return 0;
+        }
+    }
+
+    private static final int SHIFT = 1 << 16;
+
+    // ЙЦУКЕН in alphabetical order, and the QWERTY key each of its letters sits on: the first
+    // row on q w e r t y u i o p, the second on a s d f g h j k l ; ', and the third on
+    // z x c v b n m , . with х on [ and ъ on ].
+    private static final String CYRILLIC = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя";
+    private static final int[] CYRILLIC_KEY = {
+        0x09, 0x36, 0x07, 0x18, 0x0F, 0x17, 0x35, 0x33, 0x13, 0x05,
+        0x14, 0x15, 0x0E, 0x19, 0x1C, 0x0D, 0x0A, 0x0B, 0x06, 0x11,
+        0x08, 0x04, 0x2F, 0x1A, 0x1B, 0x0C, 0x12, 0x30, 0x16, 0x10,
+        0x34, 0x37, 0x1D,
+    };
+
+    /** The usage of the key charKey answers with. */
+    static int charUsage(int key) {
+        return key & 0xFFFF;
+    }
+
+    /** Whether charKey's key is pressed with Shift held. */
+    static boolean charShifted(int key) {
+        return (key & SHIFT) != 0;
+    }
+
+    /**
+     * The key a character is typed with over the panel link, or 0 for one that has no key.
+     *
+     * <p>Android's IME commits the characters of its own keyboard layout, while macOS reads the
+     * usages of the keys under the input source it has selected. So a character is answered with
+     * the key its own layout sits on: the Latin letters and digits with their own keys, and a
+     * Cyrillic one with the key ЙЦУКЕН puts it on over QWERTY. Each side's layout then gives the
+     * character it names, whichever of the two the guest happens to use.
+     */
+    static int charKey(char c) {
+        if (c == '\n' || c == '\r') return HID_RETURN;
+        if (c == '\t') return HID_TAB;
+        if (c == ' ') return HID_SPACE;
+        if (c >= 'a' && c <= 'z') return 0x04 + (c - 'a');
+        if (c >= 'A' && c <= 'Z') return (0x04 + (c - 'A')) | SHIFT;
+        if (c >= '1' && c <= '9') return 0x1E + (c - '1');
+        if (c == '0') return 0x27;
+        if (c == '№') return 0x20 | SHIFT;
+        int i = CYRILLIC.indexOf(Character.toLowerCase(c));
+        if (i >= 0) return CYRILLIC_KEY[i] | (Character.toUpperCase(c) == c ? SHIFT : 0);
+        switch (c) {
+            case '!': return 0x1E | SHIFT;
+            case '@': return 0x1F | SHIFT;
+            case '#': return 0x20 | SHIFT;
+            case '$': return 0x21 | SHIFT;
+            case '%': return 0x22 | SHIFT;
+            case '^': return 0x23 | SHIFT;
+            case '&': return 0x24 | SHIFT;
+            case '*': return 0x25 | SHIFT;
+            case '(': return 0x26 | SHIFT;
+            case ')': return 0x27 | SHIFT;
+            case '-': return 0x2D;
+            case '_': return 0x2D | SHIFT;
+            case '=': return 0x2E;
+            case '+': return 0x2E | SHIFT;
+            case '[': return 0x2F;
+            case '{': return 0x2F | SHIFT;
+            case ']': return 0x30;
+            case '}': return 0x30 | SHIFT;
+            case '\\': return 0x31;
+            case '|': return 0x31 | SHIFT;
+            case ';': return 0x33;
+            case ':': return 0x33 | SHIFT;
+            case '\'': return 0x34;
+            case '"': return 0x34 | SHIFT;
+            case '`': return 0x35;
+            case '~': return 0x35 | SHIFT;
+            case ',': return 0x36;
+            case '<': return 0x36 | SHIFT;
+            case '.': return 0x37;
+            case '>': return 0x37 | SHIFT;
+            case '/': return 0x38;
+            case '?': return 0x38 | SHIFT;
             default: return 0;
         }
     }

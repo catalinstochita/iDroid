@@ -73,6 +73,9 @@ final class HostSocket implements Closeable {
     private final class TimedInput extends InputStream {
         private final InputStream in;
         private final FileDescriptor fd;
+        // Each link has a single reader. Only the speaker uses timed reads,
+        // up to 10 ms of PCM at a time; reuse its poll storage per connection.
+        private StructPollfd[] poll;
 
         TimedInput(InputStream in, FileDescriptor fd) {
             this.in = in;
@@ -107,14 +110,18 @@ final class HostSocket implements Closeable {
             int timeout = timeoutMs;
             if (timeout <= 0) return;
             long deadline = android.os.SystemClock.uptimeMillis() + timeout;
-            StructPollfd p = new StructPollfd();
-            p.fd = fd;
-            p.events = (short) OsConstants.POLLIN;
+            if (poll == null) {
+                StructPollfd p = new StructPollfd();
+                p.fd = fd;
+                p.events = (short) OsConstants.POLLIN;
+                poll = new StructPollfd[]{p};
+            }
             while (true) {
                 int left = (int) (deadline - android.os.SystemClock.uptimeMillis());
                 if (left <= 0) throw new SocketTimeoutException();
                 try {
-                    if (Os.poll(new StructPollfd[]{p}, left) > 0) return;
+                    poll[0].revents = 0;
+                    if (Os.poll(poll, left) > 0) return;
                 } catch (ErrnoException e) {
                     if (e.errno == OsConstants.EINTR) continue;
                     throw new IOException(e);

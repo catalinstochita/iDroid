@@ -29,6 +29,8 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 			"initialMemoryPoolSizeDistributionsMB": map[string]any{"Default": 100, "RealTime": 200, "WriteCombine": 50},
 			"BackgroundBlurSupported":              true,
 			"SemanticRenderingVersion":             3,
+			"SWFRVersion":                          2,
+			"DCProcessorVersion":                   1,
 			"softISPSupported":                     true,
 		},
 	}); err != nil {
@@ -89,7 +91,19 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	chosen := read(pref)
+	act := filepath.Join(filepath.Dir(pref), "com.apple.act.plist")
+	var panorama map[string]any
+	if _, err := plist.Unmarshal(read(act), &panorama); err != nil || panorama["robustPano.enable"] != false {
+		t.Fatalf("panorama preferences = %v, error %v", panorama, err)
+	}
+	if err := writePlist(act, map[string]any{"robustPano.enable": true, "other": true}); err != nil {
+		t.Fatal(err)
+	}
+	explicit := read(act)
 	run("updated", both)
+	if !bytes.Equal(explicit, read(act)) {
+		t.Fatal("upgrade replaced panorama preferences")
+	}
 	if !bytes.Equal(chosen, read(pref)) {
 		t.Fatal("upgrade replaced user preferences")
 	}
@@ -108,7 +122,9 @@ func TestCameraInstallAndUpgrade(t *testing.T) {
 	}
 	common := got["AVCaptureDeviceCommonSettings"].(map[string]any)
 	pools := common["initialMemoryPoolSizeDistributionsMB"].(map[string]any)
-	if pools["RealTime"] != uint64(24) || common["BackgroundBlurSupported"] != false || common["SemanticRenderingVersion"] != uint64(0) {
+	if pools["RealTime"] != uint64(24) || common["BackgroundBlurSupported"] != false ||
+		common["SemanticRenderingVersion"] != uint64(0) || common["SWFRVersion"] != uint64(0) ||
+		common["DCProcessorVersion"] != uint64(0) {
 		t.Fatalf("common camera settings not trimmed: %#v", common)
 	}
 	for _, class := range []string{"AppleCamera", "AppleM2ScalerCSCDriver"} {
@@ -245,6 +261,9 @@ func TestCameraPadProfile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if _, err := os.Stat(filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.act.plist")); !os.IsNotExist(err) {
+			t.Fatal("phone panorama default applied to iPad")
+		}
 		got, err := os.ReadFile(filepath.Join(root, cameraProfile))
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("boot %d: the provider's copy differs from the iPad's profile (%v)", boot, err)
@@ -260,6 +279,45 @@ func TestCameraPadProfile(t *testing.T) {
 		}
 		if got := strings.Join(found, ","); got != "Back Camera=5,Front Camera=7" {
 			t.Fatalf("boot %d: devices %s", boot, got)
+		}
+	}
+}
+
+func TestCameraVGADataPreset(t *testing.T) {
+	for _, lens := range []cameraLens{{Width: 2304, Height: 1728}, {Width: 640, Height: 480}, {Width: 320, Height: 240}} {
+		presets := map[string]any{"AVCaptureSessionPreset640x480": map[string]any{}, "High": map[string]any{}, "Photo": map[string]any{}}
+		source, err := plist.Marshal(map[string]any{"AVCaptureDevices": []any{map[string]any{
+			"uniqueName": "Front Camera", "MultiStream": map[string]any{"AVCaptureSessionPresets": presets},
+		}}}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := configureCameraProfile(source, map[string]cameraLens{"Front Camera": lens})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			AVCaptureDevices []struct {
+				MultiStream struct {
+					AVCaptureSessionPresets map[string]struct{ DeviceFormat string }
+					AVCaptureDeviceFormats  map[string]struct {
+						Width, Height       int
+						CaptureStreamFormat string
+					}
+				}
+			}
+		}
+		if _, err := plist.Unmarshal(out, &result); err != nil {
+			t.Fatal(err)
+		}
+		m := result.AVCaptureDevices[0].MultiStream
+		sensor := fmt.Sprintf("%dx%d", lens.Width, lens.Height)
+		vga := m.AVCaptureDeviceFormats[m.AVCaptureSessionPresets["AVCaptureSessionPreset640x480"].DeviceFormat]
+		if vga.Width != min(lens.Width, 640) || vga.Height != min(lens.Height, 480) || vga.CaptureStreamFormat != sensor {
+			t.Fatalf("%s VGA format = %+v", sensor, vga)
+		}
+		if m.AVCaptureSessionPresets["Photo"].DeviceFormat != sensor || (lens.Width >= 1280 && m.AVCaptureSessionPresets["High"].DeviceFormat != "720p30") {
+			t.Fatalf("other presets changed: %+v", m.AVCaptureSessionPresets)
 		}
 	}
 }

@@ -64,10 +64,22 @@ struct Surface {
   uint64_t ram_at, ram_len;
 };
 
+constexpr size_t kKvLockStripes = 64;
+static_assert((kKvLockStripes & (kKvLockStripes - 1)) == 0);
+
+// Space stripe locks 64 bytes apart so no two lock words share a cache line, without raising
+// alignof(Table) past shm::alloc's 16-byte alignment. Never take a kv_locks stripe under g->lock.
+struct KvStripe {
+  shm::Lock lock;
+  uint8_t pad[64 - sizeof(shm::Lock)];
+};
+static_assert(sizeof(KvStripe) == 64);
+
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
   Surface s[kMaxSurfaces];
+  KvStripe kv_locks[kKvLockStripes];
 };
 
 Table* g;
@@ -78,11 +90,27 @@ struct Local {
   uint32_t id;
   uint64_t addr, len;
   int refs;
+  uint32_t busy;  // in-flight KV ops retaining this mapping across a concurrent detach
   bool in_ram;
   uint64_t ram_at;
 };
+struct OrphanMapping {
+  uint64_t addr, len;
+};
 std::mutex g_local_lock;
 std::vector<Local> g_local;
+std::vector<OrphanMapping> g_fork_orphans;
+
+void collect_fork_orphans_locked() {
+  for (size_t i = g_local.size(); i > 0; --i) {
+    Local& l = g_local[i - 1];
+    l.busy = 0;
+    if (l.refs <= 0) {
+      g_fork_orphans.push_back({l.addr, l.len});
+      g_local.erase(g_local.begin() + static_cast<long>(i - 1));
+    }
+  }
+}
 
 void file_of(uint32_t id, char* out, size_t cap) {
   snprintf(out, cap, "%s/ios-%u", path::shm_dir(), id);
@@ -92,18 +120,35 @@ void kv_file_of(uint32_t id, char* out, size_t cap) {
   snprintf(out, cap, "%s/ios-%u-kv", path::shm_dir(), id);
 }
 
+constexpr size_t kMaxKvStoreBytes = 4u << 20;
+
 // Full OSSerializeBinary value tree so object references (type 12) can be resolved
 // against the original stream before serializing standalone per-key attachment blobs.
 struct OssVal {
   uint32_t type = 0;   // 1=dict, 2=array, 3=set, 4=number, 8=symbol, 9=string, 10=data, 11=bool
   uint32_t meta = 0;   // number bit-width or bool value
+  size_t footprint = 0;
+  int height = 0;
   uint64_t num = 0;
   std::vector<uint8_t> bytes;
   std::vector<OssVal> items;  // for dict: alternating key, val
 };
 
+// Bound both the expanded tree and the copies retained for later references.
+// The in-memory representation includes vector headers as well as the wire data.
+struct OssDecode {
+  std::vector<OssVal> objects;
+  size_t remaining = 4 * kMaxKvStoreBytes;
+
+  bool reserve(size_t bytes) {
+    if (bytes > remaining) return false;
+    remaining -= bytes;
+    return true;
+  }
+};
+
 bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
-                    std::vector<OssVal>& objs, OssVal& out, bool* end_out) {
+                    OssDecode& state, OssVal& out, bool* end_out) {
   if (depth > 16 || off > len || len - off < 4) return false;
   uint32_t hdr = 0;
   memcpy(&hdr, buf + off, 4);
@@ -112,12 +157,16 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
   uint32_t type = (hdr >> 24) & 0x7fu;
   uint32_t count = hdr & 0x00ffffffu;
   if (type == 12) {  // kOSSerializeObject: reference to earlier object
-    if (count >= objs.size()) return false;
-    out = objs[count];
+    if (count >= state.objects.size()) return false;
+    const auto& prior = state.objects[count];
+    // Ancestors have a slot, but no completed value yet.
+    if (!prior.type || depth + prior.height > 16 || !state.reserve(prior.footprint)) return false;
+    out = prior;
     return true;
   }
-  const size_t my_idx = objs.size();
-  objs.emplace_back();
+  if (!state.reserve(sizeof(OssVal))) return false;
+  const size_t my_idx = state.objects.size();
+  state.objects.emplace_back();
   out = OssVal{};
   out.type = type;
   switch (type) {
@@ -127,8 +176,8 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
         if (out.items.size() >= 4096) return false;
         OssVal k, v;
         bool ke = false;
-        if (!oss_decode_one(buf, len, off, depth + 1, objs, k, &ke)) return false;
-        if (!oss_decode_one(buf, len, off, depth + 1, objs, v, &done)) return false;
+        if (!oss_decode_one(buf, len, off, depth + 1, state, k, &ke)) return false;
+        if (!oss_decode_one(buf, len, off, depth + 1, state, v, &done)) return false;
         out.items.push_back(std::move(k));
         out.items.push_back(std::move(v));
       }
@@ -139,7 +188,7 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
       while (!done) {
         if (out.items.size() >= 4096) return false;
         OssVal elem;
-        if (!oss_decode_one(buf, len, off, depth + 1, objs, elem, &done)) return false;
+        if (!oss_decode_one(buf, len, off, depth + 1, state, elem, &done)) return false;
         out.items.push_back(std::move(elem));
       }
       break;
@@ -152,7 +201,7 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
       break;
     case 8: case 9: case 10: {  // Symbol / String / Data: count bytes padded to 4
       size_t padded = (static_cast<size_t>(count) + 3u) & ~3ull;
-      if (padded > len - off) return false;
+      if (padded > len - off || !state.reserve(count)) return false;
       out.bytes.assign(buf + off, buf + off + count);
       off += padded;
       break;
@@ -163,7 +212,13 @@ bool oss_decode_one(const uint8_t* buf, size_t len, size_t& off, int depth,
     default:
       return false;
   }
-  objs[my_idx] = out;
+  out.footprint = sizeof(OssVal) + out.bytes.size();
+  for (const auto& item : out.items) {
+    out.footprint += item.footprint;
+    out.height = std::max(out.height, item.height + 1);
+  }
+  if (!state.reserve(out.footprint)) return false;
+  state.objects[my_idx] = out;
   return true;
 }
 
@@ -245,10 +300,10 @@ bool oss_parse_set_value(const uint8_t* buf, size_t len, std::vector<KvEntry>& u
   memcpy(&magic, buf, 4);
   if (magic != 0x000000d3u && magic != 0x000000d4u) return false;
   size_t off = 4;
-  std::vector<OssVal> objs;
+  OssDecode state;
   OssVal root;
   bool root_end = false;
-  if (!oss_decode_one(buf, len, off, 0, objs, root, &root_end)) return false;
+  if (!oss_decode_one(buf, len, off, 0, state, root, &root_end)) return false;
   if (root.type == 2 && root.items.size() == 2) {  // [value, key]
     std::string key;
     if (!oss_as_key(root.items[1], key)) return false;
@@ -299,8 +354,6 @@ void oss_build_dict(const std::vector<KvEntry>& entries, std::vector<uint8_t>& o
   }
 }
 
-constexpr size_t kMaxKvStoreBytes = 4u << 20;
-
 bool write_all_fd(int fd, const uint8_t* data, size_t len) {
   size_t off = 0;
   while (off < len) {
@@ -316,8 +369,11 @@ bool write_all_fd(int fd, const uint8_t* data, size_t len) {
 }
 
 bool write_file_atomic(const char* dst, const uint8_t* data, size_t len) {
-  char tmp[path::kMax + 96];
-  snprintf(tmp, sizeof tmp, "%s.tmp.%d", dst, static_cast<int>(getpid()));
+  static std::atomic<uint64_t> tmp_seq{0};
+  char tmp[path::kMax + 128];
+  const int n = snprintf(tmp, sizeof tmp, "%s.tmp.%d.%llu", dst, static_cast<int>(getpid()),
+                         static_cast<unsigned long long>(tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+  if (n < 0 || static_cast<size_t>(n) >= sizeof tmp) return false;
   int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd < 0) return false;
   bool ok = write_all_fd(fd, data, len);
@@ -377,12 +433,12 @@ KvLoadStatus kv_load(uint32_t id, std::vector<KvEntry>& entries) {
 }
 
 bool kv_save(uint32_t id, const std::vector<KvEntry>& entries) {
-  mkdir(path::shm_dir(), 0777);
   char f[path::kMax + 64];
   kv_file_of(id, f, sizeof f);
   if (entries.empty()) {
     return unlink(f) == 0 || errno == ENOENT;
   }
+  mkdir(path::shm_dir(), 0777);
   size_t total = 0;
   for (const auto& e : entries) {
     if (e.key.size() > kMaxKvStoreBytes || e.val.size() > kMaxKvStoreBytes) return false;
@@ -431,7 +487,7 @@ bool ram_room(uint64_t len, uint64_t size, uint64_t* at) {
 bool local(uint32_t id, Local* out) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local)
-    if (l.id == id) { *out = l; return true; }
+    if (l.id == id && l.refs > 0) { *out = l; return true; }
   return false;
 }
 
@@ -472,6 +528,125 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   return lead <= size && min_extent <= size - lead;
 }
 
+// The video formats IOSurface lays out itself as two planes: luma, then chroma.
+bool biplanar_format(uint32_t format) {
+  return format == 0x34323076 || format == 0x34323066 ||  // 420v 420f
+         format == 0x78343230 || format == 0x78663230;    // x420 xf20
+}
+
+// Element byte size for planar formats whose creator omits IOSurfacePlaneBytesPerElement.
+uint16_t plane_format_bpe(uint32_t format, uint32_t plane) {
+  if (biplanar_format(format)) {
+    bool ten = (format >> 24) == 'x';
+    if (plane == 0) return ten ? 2 : 1;
+    if (plane == 1) return ten ? 4 : 2;
+  } else if (format == 0x62336138 /*b3a8*/) {
+    if (plane == 0) return 4;
+    if (plane == 1) return 1;
+  }
+  return 0;
+}
+
+// Validates and derives one plane's stride, base/offset, and backing size, accounting for
+// extended border pixels around the visible width x height region.
+bool layout_plane(Plane& pl, uint32_t pixel_format, uint32_t plane_index, uint64_t row_align,
+                  uint64_t at, bool first, uint64_t& plane_end, uint64_t& plane_backed) {
+  if (!pl.element_width) pl.element_width = 1;
+  if (!pl.element_height) pl.element_height = 1;
+  bool bytes_known = pl.bytes_per_element != 0;
+  if (!pl.bytes_per_element) {
+    if (uint16_t inferred = plane_format_bpe(pixel_format, plane_index)) {
+      pl.bytes_per_element = inferred;
+      bytes_known = true;
+    } else {
+      pl.bytes_per_element = 1;
+    }
+  }
+
+  if (pl.ext_left > INT32_MAX || pl.ext_right > INT32_MAX ||
+      pl.ext_top > INT32_MAX || pl.ext_bottom > INT32_MAX) return false;
+  const uint64_t ext_w = uint64_t{pl.ext_left} + pl.ext_right;
+  const uint64_t ext_h = uint64_t{pl.ext_top} + pl.ext_bottom;
+  if (ext_w > INT32_MAX || ext_h > INT32_MAX) return false;
+  if ((ext_w || ext_h) && (!pl.width || !pl.height)) return false;
+
+  uint64_t total_w, total_h;
+  if (__builtin_add_overflow(pl.width, ext_w, &total_w)) return false;
+  if (__builtin_add_overflow(pl.height, ext_h, &total_h)) return false;
+
+  const uint64_t ew = pl.element_width, eh = pl.element_height, bpe = pl.bytes_per_element;
+  const uint64_t total_cols = total_w / ew + (total_w % ew != 0);
+  const uint64_t total_rows = total_h / eh + (total_h % eh != 0);
+  uint64_t total_row_bytes;
+  if (__builtin_mul_overflow(total_cols, bpe, &total_row_bytes)) return false;
+
+  const bool stride_given = pl.bytes_per_row != 0;
+  if (!stride_given) {
+    if (total_row_bytes > UINT64_MAX - (row_align - 1)) return false;
+    pl.bytes_per_row = align(total_row_bytes, row_align);
+  } else {
+    if (total_rows && (bytes_known || ext_w) && pl.bytes_per_row < total_row_bytes) return false;
+    if (!bytes_known) total_row_bytes = pl.bytes_per_row;
+  }
+  const uint64_t stride = pl.bytes_per_row;
+
+  uint64_t total_extent;
+  if (__builtin_mul_overflow(total_rows, stride, &total_extent)) return false;
+
+  uint64_t top_bytes, left_bytes, top_lead;
+  if (__builtin_mul_overflow(pl.ext_top / eh, stride, &top_bytes)) return false;
+  if (__builtin_mul_overflow(pl.ext_left / ew, bpe, &left_bytes)) return false;
+  if (pl.ext_left && left_bytes >= stride) return false;
+  if (__builtin_add_overflow(top_bytes, left_bytes, &top_lead)) return false;
+
+  const bool offset_given = pl.has_offset || pl.offset != 0;
+  if (pl.has_base) {
+    if (!offset_given) {
+      if (__builtin_add_overflow(pl.base, top_lead, &pl.offset)) return false;
+    } else if (pl.offset < pl.base || pl.offset - pl.base < top_lead) {
+      return false;
+    }
+  } else if (offset_given) {
+    if (pl.offset < top_lead) return false;
+    pl.base = pl.offset - top_lead;
+  } else {
+    if (!first && at > UINT64_MAX - (row_align - 1)) return false;
+    pl.base = first ? 0 : align(at, row_align);
+    if (__builtin_add_overflow(pl.base, top_lead, &pl.offset)) return false;
+  }
+  const uint64_t lead = pl.offset - pl.base;
+
+  const uint64_t vis_rows = pl.height / eh + (pl.height % eh != 0);
+  uint64_t vis_extent;
+  if (__builtin_mul_overflow(vis_rows, stride, &vis_extent)) return false;
+
+  if (!pl.size) {
+    const uint64_t extra_lead = lead - top_lead;
+    if (extra_lead > UINT64_MAX - total_extent) return false;
+    pl.size = total_extent + extra_lead;
+  } else {
+    const uint64_t min_total_extent = total_rows ? (total_rows - 1) * stride + total_row_bytes : 0;
+    if (pl.size < min_total_extent) return false;
+
+    const uint64_t vis_right_w = pl.width + pl.ext_right;
+    const uint64_t vis_bottom_h = pl.height + pl.ext_bottom;
+    const uint64_t vis_right_cols = vis_right_w / ew + (vis_right_w % ew != 0);
+    const uint64_t vis_bottom_rows = vis_bottom_h / eh + (vis_bottom_h % eh != 0);
+    const uint64_t vis_right_bytes =
+        (bytes_known || !stride_given) ? vis_right_cols * bpe : stride - left_bytes;
+    const uint64_t min_from_offset = vis_bottom_rows ? (vis_bottom_rows - 1) * stride + vis_right_bytes : 0;
+    if (lead > pl.size || min_from_offset > pl.size - lead) return false;
+  }
+
+  if (pl.base > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
+  if (total_extent > (1ull << 31) - pl.base) return false;
+  if (pl.offset > (1ull << 31) || vis_extent > (1ull << 31) - pl.offset) return false;
+
+  plane_end = pl.base + pl.size;
+  plane_backed = std::max(pl.base + std::max(pl.size, total_extent), pl.offset + vis_extent);
+  return true;
+}
+
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
 bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
@@ -508,7 +683,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     return false;
   }
   memobj::bump_maps_gen();
-  g_local.push_back({id, addr, len, 1, in_ram, ram_at});
+  g_local.push_back({id, addr, len, 1, 0, in_ram, ram_at});
   *out = g_local.back();
   return true;
 }
@@ -516,13 +691,36 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
 bool detach(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (size_t i = 0; i < g_local.size(); ++i) {
-    if (g_local[i].id != id) continue;
-    if (--g_local[i].refs > 0) return true;
+    if (g_local[i].id != id || g_local[i].refs <= 0) continue;
+    if (--g_local[i].refs > 0 || g_local[i].busy > 0) return true;
     vm::release(g_local[i].addr, g_local[i].len);
     g_local.erase(g_local.begin() + static_cast<long>(i));
     return true;
   }
   return false;
+}
+
+uint64_t pin_local(uint32_t id) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (auto& l : g_local) {
+    if (l.id != id) continue;
+    ++l.busy;
+    return l.addr;
+  }
+  return 0;
+}
+
+void unpin_local(uint32_t id) {
+  std::lock_guard<std::mutex> hold(g_local_lock);
+  for (size_t i = 0; i < g_local.size(); ++i) {
+    if (g_local[i].id != id) continue;
+    if (g_local[i].busy > 0) --g_local[i].busy;
+    if (g_local[i].refs <= 0 && g_local[i].busy == 0) {
+      vm::release(g_local[i].addr, g_local[i].len);
+      g_local.erase(g_local.begin() + static_cast<long>(i));
+    }
+    return;
+  }
 }
 
 void drop_global(uint32_t id) {
@@ -592,9 +790,15 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   b[0x63] = p.element_height;
   u32(0x64, p.cache_mode);
   u64(0x78, 0x100001000ull + id);  // trace id
-  for (uint32_t i = 0; i < p.plane_count; ++i) {
+  for (uint32_t i = 0; i < n; ++i) {
     size_t o = 0x88 + i * 0x98ull;
     const Plane& pl = p.planes[i];
+    // IOSurfaceRoot on macOS 27 returns top-level edges in record zero even with no planes.
+    u32(o + 0x88, pl.ext_right);
+    u32(o + 0x8c, pl.ext_bottom);
+    u32(o + 0x90, pl.ext_left);
+    u32(o + 0x94, pl.ext_top);
+    if (!p.plane_count) break;
     u64(o + 0x00, pl.width);
     u64(o + 0x08, pl.height);
     u64(o + 0x10, pl.base);
@@ -607,9 +811,101 @@ void reply(const Props& p, uint32_t id, const Local& l, std::vector<uint8_t>& ou
   }
 }
 
-std::atomic<uint32_t>* word(const Local& l, uint64_t off) {
-  return reinterpret_cast<std::atomic<uint32_t>*>(l.addr + off);
+std::atomic<uint32_t>* word(uint64_t base, uint64_t off) {
+  return reinterpret_cast<std::atomic<uint32_t>*>(base + off);
 }
+
+std::atomic<uint32_t>* word(const Local& l, uint64_t off) { return word(l.addr, off); }
+
+shm::Lock& kv_lock_for(uint32_t id) {
+  return g->kv_locks[id & (kKvLockStripes - 1)].lock;
+}
+
+// Fallback state-page mapping when a KV op runs on a globally live surface that this
+// process has not mapped locally (or detached just before SurfacePin took g_local_lock).
+void* map_state_page(uint32_t id, bool in_ram, uint64_t ram_at) {
+  int fd = -1;
+  uint64_t off = 0;
+  if (in_ram) {
+    uint64_t ram_size = 0;
+    if (!gpu::surface_ram(&fd, &ram_size) || ram_at > ram_size || kStatePage > ram_size - ram_at) return nullptr;
+    off = ram_at;
+  } else {
+    char f[path::kMax + 64];
+    file_of(id, f, sizeof f);
+    fd = open(f, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return nullptr;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(kStatePage)) {
+      close(fd);
+      return nullptr;
+    }
+  }
+  void* p = mmap(nullptr, kStatePage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(off));
+  if (!in_ram) close(fd);
+  return p == MAP_FAILED ? nullptr : p;
+}
+
+// Pins a live surface's global refcount and shared state page across KV file I/O so
+// drop_global cannot unlink ios-<id>-kv or recycle the slot, and a concurrent detach
+// cannot unmap the state page before attachment metadata is published. QuiesceGuard
+// stays active until drop_global finishes so an exiting sibling cannot park this thread
+// on unlock and leak s->refs. Never construct or destroy while holding a kv_locks stripe.
+struct SurfacePin {
+  shm::QuiesceGuard quiesce;
+  uint32_t id;
+  bool pinned;
+  bool local_pinned;
+  uint64_t state_addr;
+  void* temp_state;
+
+  explicit SurfacePin(uint32_t id_)
+      : id(id_), pinned(false), local_pinned(false), state_addr(0), temp_state(nullptr) {
+    bool in_ram = false;
+    uint64_t ram_at = 0;
+    {
+      shm::Hold h(g->lock);
+      Surface* s = find(id);
+      if (s) {
+        s->refs++;
+        pinned = true;
+        in_ram = s->in_ram;
+        ram_at = s->ram_at;
+      }
+    }
+    if (!pinned) return;
+    state_addr = pin_local(id);
+    if (state_addr) {
+      local_pinned = true;
+    } else {
+      temp_state = map_state_page(id, in_ram, ram_at);
+      state_addr = reinterpret_cast<uint64_t>(temp_state);
+    }
+  }
+
+  ~SurfacePin() {
+    if (local_pinned) unpin_local(id);
+    else if (temp_state) munmap(temp_state, kStatePage);
+    if (pinned) drop_global(id);
+  }
+
+  // Callers check state_addr != 0 before updating or reading attachment metadata.
+  uint32_t bump_attach_state(uint32_t size) const {
+    uint32_t cur = word(state_addr, kStAttachSeed)->load();
+    uint32_t seed = (cur | 1u) + 2u;
+    word(state_addr, kStAttachSize)->store(size);
+    word(state_addr, kStAttachSeed)->store(seed);
+    return seed;
+  }
+
+  uint32_t read_attach_seed() const {
+    uint32_t s = word(state_addr, kStAttachSeed)->load();
+    return s ? s : 3;
+  }
+
+  SurfacePin(const SurfacePin&) = delete;
+  SurfacePin& operator=(const SurfacePin&) = delete;
+};
 
 int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
   Props p;
@@ -654,6 +950,7 @@ void compress_normalize(Props& p) {
     }
     p.pixel_format = linear_fmt;
     p.plane_count = 0;
+    p.planes[0] = {};
     p.offset = 0;
     p.bytes_per_row = 0;
     p.alloc_size = 0;
@@ -684,6 +981,8 @@ void compress_normalize(Props& p) {
           if (!pl.height) pl.height = p.height;
           pl.base = 0;
           pl.has_base = false;
+          pl.has_offset = false;
+          pl.ext_left = pl.ext_right = pl.ext_top = pl.ext_bottom = 0;
           pl.offset = 0;
           pl.bytes_per_row = 0;
           pl.size = 0;
@@ -699,15 +998,26 @@ void compress_normalize(Props& p) {
   }
 }
 
+// Whether two planes' full-stride backing ranges overlap.
+bool planes_overlap(const Props& p, const uint64_t (&backed_end)[4]) {
+  for (uint32_t i = 0; i < p.plane_count; ++i)
+    for (uint32_t j = i + 1; j < p.plane_count; ++j) {
+      const Plane& a = p.planes[i];
+      const Plane& b = p.planes[j];
+      if (backed_end[i] > a.base && backed_end[j] > b.base &&
+          a.base < backed_end[j] && b.base < backed_end[i])
+        return true;
+    }
+  return false;
+}
+
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 bool layout_at(Props& p, uint64_t row_align) {
   compress_normalize(p);
   if (!p.pixel_format && !p.bytes_per_element && !p.plane_count && !p.alloc_size) p.pixel_format = 0x42475241;  // BGRA
   if (!p.element_width) p.element_width = 1;
   if (!p.element_height) p.element_height = 1;
-  bool biplanar = p.pixel_format == 0x34323076 || p.pixel_format == 0x34323066 ||  // 420v 420f
-                  p.pixel_format == 0x78343230 || p.pixel_format == 0x78663230;    // x420 xf20
-  if (biplanar && !p.plane_count) {
+  if (biplanar_format(p.pixel_format) && !p.plane_count) {
     bool ten = (p.pixel_format >> 24) == 'x';
     p.plane_count = 2;
     p.planes[0] = {p.width, p.height, 0, 0, 0, static_cast<uint16_t>(ten ? 2 : 1), 1, 1};
@@ -719,31 +1029,20 @@ bool layout_at(Props& p, uint64_t row_align) {
   uint64_t backed = 0;
   if (p.plane_count) {
     p.offset = 0;  // top-level IOSurfaceOffset applies only to non-planar surfaces
-    uint64_t at = 0;
+    uint64_t next_at = 0, min_alloc = 0;
+    uint64_t backed_end[4]{};
     for (uint32_t i = 0; i < p.plane_count; ++i) {
-      Plane& pl = p.planes[i];
-      if (!pl.element_width) pl.element_width = 1;
-      if (!pl.element_height) pl.element_height = 1;
-      const bool bytes_known = pl.bytes_per_element != 0;
-      if (!pl.bytes_per_element) pl.bytes_per_element = 1;
-      if (pl.has_base) {
-        if (!pl.offset) pl.offset = pl.base;
-        if (pl.base > pl.offset) return false;
-      } else {
-        if (!pl.offset && i) pl.offset = align(at, row_align);
-        pl.base = pl.offset;
-      }
-      const uint64_t lead = pl.offset - pl.base;
-      uint64_t extent;
-      if (!layout_rows(pl.width, pl.height, pl.element_width, pl.element_height, pl.bytes_per_element,
-                       row_align, bytes_known, lead, pl.bytes_per_row, pl.size, extent)) return false;
-      if (pl.base > (1ull << 31) || pl.size > (1ull << 31) - pl.base) return false;
-      if (pl.offset > (1ull << 31) || extent > (1ull << 31) - pl.offset) return false;
-      at = std::max(at, pl.base + pl.size);
-      backed = std::max(backed, std::max(pl.base + pl.size, pl.offset + extent));
+      uint64_t plane_end, plane_backed;
+      if (!layout_plane(p.planes[i], p.pixel_format, i, row_align, next_at, i == 0, plane_end, plane_backed))
+        return false;
+      backed_end[i] = plane_backed;
+      min_alloc = std::max(min_alloc, plane_end);
+      next_at = std::max(next_at, plane_backed);
+      backed = std::max(backed, plane_backed);
     }
-    if (!p.alloc_size) p.alloc_size = at;
-    if (p.alloc_size < at) return false;
+    if (planes_overlap(p, backed_end)) return false;
+    if (!p.alloc_size) p.alloc_size = min_alloc;
+    if (p.alloc_size < min_alloc) return false;
     if (!p.bytes_per_row) p.bytes_per_row = p.planes[0].bytes_per_row;
     if (!p.bytes_per_element) p.bytes_per_element = p.planes[0].bytes_per_element;
   } else {
@@ -772,17 +1071,6 @@ bool layout_at(Props& p, uint64_t row_align) {
   return true;
 }
 
-// Whether two of the planes laid out share bytes.
-bool planes_overlap(const Props& p) {
-  for (uint32_t i = 0; i < p.plane_count; ++i)
-    for (uint32_t j = i + 1; j < p.plane_count; ++j) {
-      const Plane& a = p.planes[i];
-      const Plane& b = p.planes[j];
-      if (a.size && b.size && a.base < b.base + b.size && b.base < a.base + a.size) return true;
-    }
-  return false;
-}
-
 }  // namespace
 
 // Fills in what the creator left out, the way IOSurface derives it. Where the GPU's host takes
@@ -792,15 +1080,35 @@ bool planes_overlap(const Props& p) {
 // at an offset it gave) is laid out at 64 bytes, as it was without a host: the GPU then works on a
 // copy of the surface, and no surface that a 64-byte layout takes is refused.
 bool layout(Props& p) {
+  const Props asked = p;
   const uint64_t host = gpu::surface_row_alignment();
   if (host > kRowAlign) {
     Props wide = p;
-    if (layout_at(wide, host) && !planes_overlap(wide)) {
+    if (layout_at(wide, host)) {
       p = wide;
       return true;
     }
   }
-  return layout_at(p, kRowAlign) && !planes_overlap(p);
+  if (layout_at(p, kRowAlign)) return true;
+  // A video surface whose creator's plane geometry does not lay out: IOSurface's own two
+  // planes for the format back it instead, and the reply tells the creator the layout it got.
+  // The creator's size still has to hold them (layout_at checks it), so a short one is
+  // refused as before.
+  if (!biplanar_format(asked.pixel_format) || !asked.plane_count) return false;
+  // Do not silently drop extended-pixel plane metadata or bypass validation on invalid counts.
+  for (uint32_t i = 0; i < asked.plane_count && i < 4; ++i) {
+    const Plane& pl = asked.planes[i];
+    if (pl.ext_left || pl.ext_right || pl.ext_top || pl.ext_bottom) return false;
+  }
+  Props derived = asked;
+  derived.plane_count = 0;
+  derived.bytes_per_row = 0;
+  derived.bytes_per_element = 0;
+  derived.offset = 0;
+  for (Plane& pl : derived.planes) pl = {};
+  if (!layout_at(derived, kRowAlign)) return false;
+  p = derived;
+  return true;
 }
 
 void port_gone(uint32_t id) { drop_global(id); }
@@ -819,15 +1127,40 @@ static std::atomic<uint32_t> g_fallbacks_logged{0};
 void reset() {
   new (&g_local_lock) std::mutex();
   g_local.clear();
+  g_fork_orphans.clear();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
 }
 
+void before_fork() {
+  g_local_lock.lock();
+  size_t orphans = 0;
+  for (const auto& l : g_local)
+    if (l.refs <= 0) ++orphans;
+  if (orphans > 0) g_fork_orphans.reserve(g_fork_orphans.size() + orphans);
+}
+
+void after_fork(bool child) {
+  if (child) collect_fork_orphans_locked();
+  g_local_lock.unlock();
+}
+
 void reset_after_fork() {
-  // Held, perhaps, by a thread of the parent's that is not here.
+  // Held, perhaps, by another thread on execve (which does not run before_fork).
+  // Fork orphans are collected in after_fork(true) with pre-reserved capacity, and
+  // spawn/exec paths drop the address space in reset(); do not touch g_local here.
   new (&g_local_lock) std::mutex();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
+}
+
+void finish_fork_cleanup() {
+  std::vector<OrphanMapping> orphans;
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    orphans.swap(g_fork_orphans);
+  }
+  for (const auto& o : orphans) vm::release(o.addr, o.len);
 }
 
 // A surface that could not be made: a picture that stays blank (a wallpaper, a widget, a
@@ -985,12 +1318,12 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
                                updates)) {
         return kIOReturnBadArgument;
       }
-      Local l;
-      const bool have_local = local(id, &l);
       uint32_t seed = 3;
       {
-        shm::Hold h(g->lock);
-        if (!find(id)) return kIOReturnNotFound;
+        SurfacePin pin(id);
+        if (!pin.pinned) return kIOReturnNotFound;
+        if (!pin.state_addr) return kIOReturnNoMemory;
+        shm::Hold kh(kv_lock_for(id));
         std::vector<KvEntry> entries;
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
         for (auto& u : updates) {
@@ -1003,12 +1336,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         std::vector<uint8_t> dict_blob;
         oss_build_dict(entries, dict_blob);
         if (!kv_save(id, entries)) return kIOReturnNoMemory;
-        if (have_local) {
-          uint32_t cur = word(l, kStAttachSeed)->load();
-          seed = (cur | 1u) + 2u;
-          word(l, kStAttachSize)->store(static_cast<uint32_t>(dict_blob.size()));
-          word(l, kStAttachSeed)->store(seed);
-        }
+        seed = pin.bump_attach_state(static_cast<uint32_t>(dict_blob.size()));
       }
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);
@@ -1021,25 +1349,22 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       size_t max_k = struct_in.size() - 12;
       size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
       std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
-      Local l;
-      const bool have_local = local(id, &l);
       uint32_t seed = 3;
-      std::vector<uint8_t> payload;
+      std::vector<KvEntry> entries;
       {
-        shm::Hold h(g->lock);
-        if (!find(id)) return kIOReturnNotFound;
-        if (have_local) {
-          uint32_t s = word(l, kStAttachSeed)->load();
-          if (s) seed = s;
-        }
-        std::vector<KvEntry> entries;
+        SurfacePin pin(id);
+        if (!pin.pinned) return kIOReturnNotFound;
+        if (!pin.state_addr) return kIOReturnNoMemory;
+        shm::Hold kh(kv_lock_for(id));
+        seed = pin.read_attach_seed();
         if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
-        if (key.empty()) {
-          oss_build_dict(entries, payload);
-        } else {
-          for (auto& e : entries) {
-            if (e.key == key) { payload = std::move(e.val); break; }
-          }
+      }
+      std::vector<uint8_t> payload;
+      if (key.empty()) {
+        oss_build_dict(entries, payload);
+      } else {
+        for (auto& e : entries) {
+          if (e.key == key) { payload = std::move(e.val); break; }
         }
       }
       if (payload.empty()) {
@@ -1059,30 +1384,27 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       size_t max_k = struct_in.size() - 12;
       size_t klen = strnlen(reinterpret_cast<const char*>(struct_in.data() + 12), max_k);
       std::string key(reinterpret_cast<const char*>(struct_in.data() + 12), klen);
-      Local l;
-      const bool have_local = local(id, &l);
       uint32_t seed = 3;
       {
-        shm::Hold h(g->lock);
-        if (!find(id)) return kIOReturnNotFound;
+        SurfacePin pin(id);
+        if (!pin.pinned) return kIOReturnNotFound;
+        if (!pin.state_addr) return kIOReturnNoMemory;
+        shm::Hold kh(kv_lock_for(id));
         std::vector<KvEntry> entries;
-        if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
-        if (key.empty()) {
-          entries.clear();
-        } else {
+        if (!key.empty()) {
+          if (kv_load(id, entries) == KvLoadStatus::kError) return kIOReturnNoMemory;
           entries.erase(std::remove_if(entries.begin(), entries.end(),
                                        [&](const KvEntry& e) { return e.key == key; }),
                         entries.end());
         }
-        std::vector<uint8_t> dict_blob;
-        oss_build_dict(entries, dict_blob);
-        if (!kv_save(id, entries)) return kIOReturnNoMemory;
-        if (have_local) {
-          uint32_t cur = word(l, kStAttachSeed)->load();
-          seed = (cur | 1u) + 2u;
-          word(l, kStAttachSize)->store(entries.empty() ? 0u : static_cast<uint32_t>(dict_blob.size()));
-          word(l, kStAttachSeed)->store(seed);
+        uint32_t dict_size = 0;
+        if (!entries.empty()) {
+          std::vector<uint8_t> dict_blob;
+          oss_build_dict(entries, dict_blob);
+          dict_size = static_cast<uint32_t>(dict_blob.size());
         }
+        if (!kv_save(id, entries)) return kIOReturnNoMemory;
+        seed = pin.bump_attach_state(dict_size);
       }
       struct_out.resize(4);
       memcpy(struct_out.data(), &seed, 4);

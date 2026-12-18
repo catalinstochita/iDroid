@@ -36,10 +36,18 @@ final class Kernel {
     private static final String AVC_DECODER = "--avc-decoder";
     private static final String HEVC_DECODER = "--hevc-decoder";
     private static VideoDecoderLink video;  // owned by this boot, not by an Activity
+    private static boolean shuttingDown;  // terminal for this app process, guarded by Kernel.class
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
+
+    /** The last boot did not start because the GPU cannot draw for iOS (Gpu.cpuAllowed). */
+    private static volatile boolean gpuRequired;
+
+    static boolean gpuRequired() {
+        return gpuRequired;
+    }
 
     private Kernel() { }
 
@@ -55,33 +63,54 @@ final class Kernel {
 
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
+        if (shuttingDown) return State.FAILED;
         return boot(c, false);
     }
 
     static synchronized State safeBoot(Context c) throws IOException {
+        if (shuttingDown) return State.FAILED;
         if (Device.current(c) != Device.PHONE || !hasFirmware(c) || Setup.needed(c))
             throw new IOException(c.getString(R.string.safe_setup));
         if (DownloadService.running())
             throw new IOException(c.getString(R.string.settings_device_busy));
         if (Installer.busy())
             throw new IOException(c.getString(R.string.settings_delete_system_installing));
+        // Safe mode draws on the CPU: a way around a GPU setting that went wrong, not a way
+        // to run iOS where the GPU cannot draw for it.
+        if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
+            throw new IOException(c.getString(R.string.gpu_required));
         offline(c);
         return boot(c, true);
     }
 
     private static State boot(Context c, boolean safe) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        if (process != null && process.isAlive()) return State.RUNNING;
+        if (process != null && process.isAlive()) {
+            if (Device.current(c).ios()) WifiLink.start(c);
+            return State.RUNNING;
+        }
+        gpuRequired = false;
         ExitReport.finish();
         NetworkLink.start(c, home(c));
         AndroidFolder.start(c, Device.current(c));
-        if (panelAnswers(c)) {
+        // A surviving guest child can still answer the panel after launchd was killed.
+        // Only trust the socket when we have no launchd handle (an earlier app process).
+        if (process == null && panelAnswers(c)) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
-            if (current == Device.PHONE && video == null)
+            if ((current == Device.PHONE || current == Device.MAC) && video == null)
                 video = VideoDecoderLink.reattach(home(c));
+            if (current.ios()) {
+                final int reattachBoot;
+                synchronized (bootLock) {
+                    reattachBoot = ++generation;
+                }
+                WifiLink.start(c);
+                watchReattached(c.getApplicationContext(), reattachBoot);
+            }
             return State.RUNNING;
         }
+        WifiLink.stop();
         synchronized (bootLock) {
             killAll();  // what is left of a boot that no longer serves the panel
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
@@ -89,15 +118,17 @@ final class Kernel {
         BootStats boot = new BootStats(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
         stats = boot;
         File home = home(c);
+        Device device = Device.current(c);
         java.util.List<String> extra = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.args"));
+        if (device != Device.PHONE) extra = BootStats.withoutPhonePackageFlags(extra);
         java.util.List<String> decoders = takeDecoderOptions(extra);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
+        SafeModeNotice.forget(c);
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         OrientationLockSync.forget(c);
         new InstallJobs(home).discardPreviews();
         String panelSocket = PanelLink.socketPath(c).getPath();
-        Device device = Device.current(c);
         java.util.List<String> program = safe ? java.util.Collections.emptyList() : lines(new File(home, "ikernel.run"));
         if (device == Device.PHONE && program.isEmpty() && panelEnabled(extra, panelSocket))
             boot.watchPhone(Setup.firstBoot(c));
@@ -124,27 +155,84 @@ final class Kernel {
             cmd.add(WifiLink.socketPath(c).getPath());
         }
         // Read once so a change during startup takes effect on the next boot.
-        boolean camera = device != Device.PHONE || !safe && c.getSharedPreferences("panel", Context.MODE_PRIVATE)
-                .getBoolean(CameraLink.ENABLED, true);
-        GuestFiles.install(c, new File(home, "root"), camera);
-        syncAppliedSerial(home, bootSerial);
-        // Hardware rendering, where the GPU's host starts.
-        PhoneDisplay display = null;
+        File root = new File(home, "root");
+        android.content.SharedPreferences panelPrefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        boolean camera = device != Device.PHONE || !safe && panelPrefs.getBoolean(CameraLink.ENABLED, true);
+        boolean sileoSetting = !safe && device == Device.PHONE
+                && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
+        PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            int points = prefs.getInt(PhoneDisplay.WIDTH, 390);
             try {
-                display = Device.phoneDisplay(c, prefs.getInt(PhoneDisplay.WIDTH, 390), quality).effective(extra);
+                display = Device.phoneDisplay(c, points, quality).effective(extra);
+                // Drawn on the CPU, every pixel is the processor's to draw and the link's to
+                // carry: the same layout at 2x has 4/9 of 3x's. --phone-display in
+                // ikernel.args still decides either.
+                lighter = Device.phoneDisplay(c, points, 2).effective(extra);
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
-            // Use the resolved scale, including Battery Saver and command-line overrides.
-            // A pre-upgrade installation may have an untracked cache at either scale.
+        } else if (device == Device.MAC) {
+            int[] geom = Device.macPanelGeometry(c);
+            macPanelSpec = MacDesktop.panelSpec(geom);
+        }
+        // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
+        // startup; overlap them on a worker thread and join before reading camera/Sileo state.
+        Runnable guestPrep = () -> {
+            GuestFiles.install(c, root, camera, sileoSetting);
+            syncAppliedSerial(home, bootSerial);
+            if (device.ios()) Locales.apply(c, root);  // Android's languages, region, clock format
+        };
+        java.util.List<String> gpu;
+        if (safe) {
+            guestPrep.run();
+            gpu = java.util.Collections.emptyList();
+        } else {
+            Thread prepThread = new Thread(guestPrep, "guest-prep");
+            prepThread.start();
+            Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
+            try {
+                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep);
+            } finally {
+                awaitPrep.run();
+            }
+        }
+        boolean sileo = sileoSetting && SileoBootstrap.isInstalled(root);
+        boolean tweaks = sileo && panelPrefs.getBoolean(SileoBootstrap.TWEAKS_ENABLED + device.model, false);
+        if (sileo && !extra.contains("--sileo")) cmd.add("--sileo");
+        if (tweaks && !extra.contains("--tweaks")) cmd.add("--tweaks");
+        if (device == Device.MAC) {
+            cmd.add("--panel");
+            cmd.add(macPanelSpec);
+            cmd.add("--touch-rotate");
+            cmd.add("0");
+        }
+        boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
+        if (cpuDisplay && !safe && program.isEmpty() && !Gpu.cpuAllowed(c, home)
+                && !BootStats.requestsGpu(withProgram(extra))) {
+            // No boot drawn on the CPU that was not chosen (Gpu.cpuAllowed): the app says why
+            // iOS did not start, and opens the guide's GPU step, where it can be. Not an
+            // exit to report: nothing was started.
+            synchronized (boot) { boot.failed = true; }
+            gpuRequired = true;
+            Log.e(TAG, "the GPU cannot draw for " + device.system + " (files/gpu-host.log): not started");
+            return State.FAILED;
+        }
+        cmd.addAll(gpu);
+        if (device == Device.PHONE) {
+            // The picture drawn on the CPU is the lighter one (Gpu.start gave a host for the
+            // wallpapers the same). Use the resolved scale, including Battery Saver and
+            // command-line overrides. A pre-upgrade installation may have an untracked cache
+            // at either scale.
+            if (cpuDisplay) display = lighter;
+            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
             int scale = display == null ? 3 : display.scale;
             int previous = prefs.getInt("boot-scale", 0);
             if (previous != scale) {
-                if (PhoneDisplay.refreshScale(new File(home, "root"), previous, scale))
+                if (PhoneDisplay.refreshScale(root, previous, scale))
                     prefs.edit().putInt("boot-scale", scale).commit();
                 else Log.w(TAG, "could not refresh MobileGestalt scale");
             }
@@ -152,20 +240,10 @@ final class Kernel {
                 cmd.add("--phone-display");
                 cmd.add(display.spec());
             }
-        } else if (device == Device.MAC) {
-            int[] geom = Device.macPanelGeometry(c);
-            macPanelSpec = MacDesktop.panelSpec(geom);
-            cmd.add("--panel");
-            cmd.add(macPanelSpec);
-            cmd.add("--touch-rotate");
-            cmd.add("0");
         }
-        java.util.List<String> gpu = safe ? java.util.Collections.emptyList() : Gpu.start(c, home, display, camera);
-        cmd.addAll(gpu);
-        boolean cpuDisplay = gpu.isEmpty() || gpu.contains("--gpu-only");
         if (cpuDisplay) {
-            // Drawn on the CPU there are no GPU options, --refresh included: Settings' refresh
-            // rate is passed here, so that it holds for either way of drawing.
+            // Drawn on the CPU there are no GPU options, --refresh included: at most ikernel's
+            // default 60, whatever the screen allows, or Settings' refresh rate where lower.
             int limited = Gpu.limitedRate(c);
             if (limited > 0) {
                 cmd.add("--refresh");
@@ -191,16 +269,18 @@ final class Kernel {
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
-        if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
+        if (device.ios()) Locales.reduceTransparency(c, root, cpuDisplay);
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
-        if (device == Device.PHONE) {
+        if (device == Device.MAC) decoders.remove("--hevc-decoder");
+        if (device == Device.PHONE || device == Device.MAC) {
             video = VideoDecoderLink.forBoot(home, !decoders.isEmpty());
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {
+            LogShare.beforeBoot(home);
             process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
@@ -216,6 +296,12 @@ final class Kernel {
             activeMacPanelSpec = macPanelSpec;
             saveMacPanelSpec(c, macPanelSpec);
             Log.i(TAG, "booted: " + ikernel);
+            BatteryLink.poke();
+            TorchLink.poke();
+            if (device.ios()) {
+                WifiLink.start(c);
+                WifiLink.poke();
+            }
             watchEnd(c.getApplicationContext(), process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
@@ -241,6 +327,15 @@ final class Kernel {
             video.close();
             video = null;
         }
+    }
+
+    /** ikernel.args as requestsGpu reads a command: after the program's name. */
+    private static java.util.List<String> withProgram(java.util.List<String> args) {
+        java.util.List<String> command = new java.util.ArrayList<>();
+        command.add("ikernel");
+        command.addAll(args);
+        command.add("/sbin/launchd");
+        return command;
     }
 
     private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {
@@ -346,7 +441,7 @@ final class Kernel {
      */
     static synchronized void switchTo(Context c, Device d) {
         BackgroundService.stop();
-        if (!d.ios()) WifiLink.stop();
+        WifiLink.stop();
         ExitReport.finish();
         killAll();
         stats = null;
@@ -399,7 +494,10 @@ final class Kernel {
      */
     static synchronized boolean deleteSystem(Context c, Device d) {
         AndroidFolder.stop(d);
-        if (d == Device.current(c)) switchTo(c, d);
+        if (d == Device.current(c)) {
+            WifiLink.stop();
+            switchTo(c, d);
+        }
         File home = d.home(c), trash = trash(c);
         trash.mkdirs();
         boolean moved = true;
@@ -426,7 +524,7 @@ final class Kernel {
         for (int i = 0; i + 1 < extra.size(); ) {
             String option = extra.get(i++);
             if (!option.startsWith("-")) break;
-            if ("--no-qos-nice".equals(option)) continue;
+            if (BootStats.optionWidth(option) == 1) continue;
             String value = extra.get(i++);
             if ("--panel-socket".equals(option)) socket = value;
         }
@@ -438,6 +536,17 @@ final class Kernel {
         if (Device.current(c) != Device.PHONE || !hasFirmware(c)) return;
         switchTo(c, Device.PHONE);
         boot(c);
+    }
+
+    /** Accept a delayed package reboot only while its original guest boot still owns it. */
+    static synchronized boolean restartPhoneIfCurrent(Context c, int expectedGeneration) {
+        synchronized (bootLock) {
+            if (generation != expectedGeneration || Device.current(c) != Device.PHONE
+                    || !hasFirmware(c)) return false;
+            ++generation;  // claim the request before an end watcher can advance this boot
+        }
+        restartPhone(c);
+        return true;
     }
 
     /** Recheck the confirmed boot under the switch lock. The Home signal can beat its observer. */
@@ -543,28 +652,123 @@ final class Kernel {
                 closeVideo();  // includes an unexpected exit, with no reboot marker
             }
             boolean restart;
+            boolean unexpectedExit = false;
+            boolean staleReattachedExit = false;
             synchronized (bootLock) {
-                if (boot != generation) return;  // a later boot owns the marker and the screen
-                String how = null;
-                try {
-                    how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
-                            java.nio.charset.StandardCharsets.US_ASCII).trim();
-                } catch (IOException e) {
-                    // none: the status says it, or the system ended otherwise
+                if (boot != generation) {  // a later boot or reattach owns the screen
+                    staleReattachedExit = true;
+                    restart = false;
+                } else {
+                    String how = null;
+                    try {
+                        how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
+                                java.nio.charset.StandardCharsets.US_ASCII).trim();
+                    } catch (IOException e) {
+                        // none: the status says it, or the system ended otherwise
+                    }
+                    ended.delete();
+                    int status = p.exitValue();
+                    if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
+                    else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
+                    else {
+                        unexpectedExit = true;
+                        restart = false;
+                    }
+                    if (!unexpectedExit) {
+                        ++generation;  // this boot's end is no failure
+                        Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+                    }
                 }
-                ended.delete();
-                int status = p.exitValue();
-                if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
-                else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
-                else return;  // killed, crashed, or stopped by the app: the boot watcher's to report
-                ++generation;  // this boot's end is no failure
-                Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+            }
+            if (staleReattachedExit) {
+                boolean stillCurrentProcess;
+                synchronized (Kernel.class) {
+                    stillCurrentProcess = (process == p);
+                    if (stillCurrentProcess) process = null;
+                }
+                if (stillCurrentProcess) WifiLink.stop();
+                return;
+            }
+            if (unexpectedExit) {
+                report(boot, WifiLink::stop);
+                return;  // killed, crashed, or stopped by the app: the boot watcher's to report
             }
             shutdown();
             EndListener l = onEnd;
             if (l != null) l.onEnd(restart);
             else if (restart) boot(c);
         }, "ikernel-end");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static long procStartTime(int pid) {
+        try {
+            String stat = new String(java.nio.file.Files.readAllBytes(new File("/proc/" + pid + "/stat").toPath()),
+                    java.nio.charset.StandardCharsets.US_ASCII);
+            int rparen = stat.lastIndexOf(')');
+            if (rparen < 0 || rparen + 2 >= stat.length()) return -1L;
+            String[] fields = stat.substring(rparen + 2).trim().split("\\s+");
+            return fields.length > 19 ? Long.parseLong(fields[19]) : -1L;
+        } catch (Exception ignored) {
+            return -1L;
+        }
+    }
+
+    private static long[] findInitialIkernelIdentity() {
+        File[] all = new File("/proc").listFiles();
+        if (all == null) return null;
+        int selfUid = android.os.Process.myUid();
+        int bestPid = -1;
+        long bestStart = Long.MAX_VALUE;
+        for (File f : all) {
+            try {
+                int pid = Integer.parseInt(f.getName());
+                if (Os.stat(f.getPath()).st_uid != selfUid) continue;
+                if (!exePath(Os.readlink(f + "/exe")).endsWith("/libikernel.so")) continue;
+                long st = procStartTime(pid);
+                if (st >= 0 && st < bestStart) {
+                    bestStart = st;
+                    bestPid = pid;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return bestPid > 0 ? new long[] { bestPid, bestStart } : null;
+    }
+
+    private static boolean initialIkernelAlive(int pid, long startTime) {
+        try {
+            if (procStartTime(pid) != startTime) return false;
+            return exePath(Os.readlink("/proc/" + pid + "/exe")).endsWith("/libikernel.so");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static void watchReattached(Context app, int boot) {
+        final long[] identity = findInitialIkernelIdentity();
+        Thread t = new Thread(() -> {
+            while (true) {
+                android.os.SystemClock.sleep(1000);
+                synchronized (bootLock) {
+                    if (boot != generation || process != null) return;
+                }
+                if (identity != null) {
+                    if (initialIkernelAlive((int) identity[0], identity[1])) continue;
+                } else if (panelAnswers(app)) {
+                    continue;
+                }
+                synchronized (Kernel.class) {
+                    synchronized (bootLock) {
+                        if (boot != generation || process != null) return;
+                        ++generation;
+                    }
+                    WifiLink.stop();
+                    return;
+                }
+            }
+        }, "ikernel-reattach-watch");
         t.setDaemon(true);
         t.start();
     }
@@ -674,8 +878,8 @@ final class Kernel {
                 String v = extra.get(++i);
                 if (v.length() > 63) v = v.substring(0, 63);  // kernel/iokit.cpp g_serial_override[64]
                 effective = v.isEmpty() ? defaultSerial : v;
-            } else if (!"--no-qos-nice".equals(arg) && i + 1 < extra.size()) {
-                i++;  // every other ikernel option takes one value
+            } else if (BootStats.optionWidth(arg) != 1 && i + 1 < extra.size()) {
+                i++;  // skip this option's value
             }
         }
         return effective;
@@ -761,6 +965,7 @@ final class Kernel {
      * reclaim all of iDroid's memory.
      */
     static synchronized void shutdownAll() {
+        shuttingDown = true;  // watchEnd may already have accepted a restart under bootLock
         synchronized (bootLock) { ++generation; }  // a watcher's end belongs to this boot, not a failure
         shutdown();
     }
@@ -773,7 +978,7 @@ final class Kernel {
      * take a slow system for a gone one and end it. A listener whose queue is full answers too.
      * Not on the main thread.
      */
-    private static boolean panelAnswers(Context c) {
+    static boolean panelAnswers(Context c) {
         File path = PanelLink.socketPath(c);
         if (!path.exists()) return false;
         // Natively the connect does not wait: on a full queue it says so (EAGAIN) at once.

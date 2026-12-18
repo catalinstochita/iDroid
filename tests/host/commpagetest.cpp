@@ -18,9 +18,16 @@
 #include <vector>
 
 #include "../../kernel/commpage.h"
+#include "../../kernel/cpu_topo.h"
 #include "../../kernel/log.h"
 #include "../../kernel/quiescent.h"
 #include "../../kernel/vm.h"
+
+extern "C" {
+extern uint64_t g_fast_time_mul_int;
+extern uint64_t g_fast_time_mul_frac;
+extern uint32_t g_fast_time_mode;
+}
 
 // What commpage.cpp needs of the rest of ikernel.
 namespace idroid {
@@ -88,14 +95,65 @@ void trap_for(double time) {
   for (const double end = ms() + time; ms() < end;) commpage::quiescent_tick();
 }
 
+void test_fast_time_scale() {
+  const uint64_t rates[] = {24000000, 19200000, 25600000, 26000000, 13000000, 38400000, 62500000};
+  bool exact_ok = true, mono_ok = true, long_ok = true;
+  for (uint64_t rate : rates) {
+    const commpage::Scale s = commpage::make_scale(rate);
+    const bool exact_rate = (rate == 24000000 || rate == 19200000 || rate == 25600000);
+    uint64_t prev = 0;
+    for (uint64_t e = 0; e < 2048; ++e) {
+      const uint64_t got = commpage::scale_ticks(e, s);
+      const uint64_t want = static_cast<uint64_t>((static_cast<__uint128_t>(e) * commpage::kFrequency) / rate);
+      if (got < prev) mono_ok = false;
+      prev = got;
+      const uint64_t diff = got > want ? got - want : want - got;
+      if (exact_rate ? diff != 0 : diff > 1) exact_ok = false;
+    }
+    const uint64_t ten_years = rate * 86400ull * 3650ull;
+    const uint64_t got10 = commpage::scale_ticks(ten_years, s);
+    const uint64_t want10 =
+        static_cast<uint64_t>((static_cast<__uint128_t>(ten_years) * commpage::kFrequency) / rate);
+    const uint64_t diff10 = got10 > want10 ? got10 - want10 : want10 - got10;
+    if (exact_rate ? diff10 != 0 : diff10 > 1) long_ok = false;
+  }
+  check(exact_ok && mono_ok && long_ok, "fast_time scale is monotonic and exact across SoC rates");
+}
+
+bool cluster_pages_match(const cpu_topo::Info& topo) {
+  const uint8_t want_clusters = cpu_topo::cluster_count(topo);
+  const int limit = topo.total < 256 ? topo.total : 256;
+  for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) {
+    const auto* p = reinterpret_cast<const uint8_t*>(addr);
+    if (p[0x02F] != want_clusters) return false;
+    bool seen0 = false, seen1 = false;
+    for (int c = 0; c < 256; ++c) {
+      const uint8_t cid = p[0x200 + c];
+      if (cid >= want_clusters) return false;
+      const uint8_t want = (topo.heterogeneous && c < limit && CPU_ISSET(c, &topo.p_mask)) ? 1 : 0;
+      if (cid != want) return false;
+      if (c < limit) {
+        if (cid == 0) seen0 = true;
+        if (cid == 1) seen1 = true;
+      }
+    }
+    if (topo.heterogeneous && topo.total <= 256 && (!seen0 || !seen1)) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
+  test_fast_time_scale();
   test_order();
   commpage::install();
+  check(g_fast_time_mode == 1, "fast_time is active on this host counter rate");
   check(!memcmp(reinterpret_cast<void*>(vm::kCommpage), "commpage 64-bit", 16) &&
             !memcmp(reinterpret_cast<void*>(vm::kCommpageRo), "commpage 64-bit", 16),
         "both pages are there");
+  check(cluster_pages_match(cpu_topo::info()),
+        "commpage cluster count and CPU-to-cluster map agree");
 
   uint64_t token = done_token();
   for (int i = 0; i < 100; ++i) commpage::quiescent_tick();
@@ -151,6 +209,29 @@ int main() {
   }
   waitpid(child, &status, 0);
   check(status == 0 && counter() == from, "a program has a counter of its own");
+
+  child = fork();
+  if (child == 0) {
+    auto make_pol = [](long khz, const char* list) {
+      cpu_topo::Policy pol{};
+      pol.max_khz = khz;
+      CPU_ZERO(&pol.mask);
+      cpu_topo::parse_cpu_list(list, &pol.mask, &pol.count);
+      return pol;
+    };
+    const cpu_topo::Policy het_pols[] = {make_pol(1800000, "0-3"), make_pol(2800000, "4-7")};
+    cpu_topo::g_initialized = true;
+    cpu_topo::g_info = cpu_topo::classify(8, het_pols, 2);
+    commpage::install();
+    const bool het_ok = cluster_pages_match(cpu_topo::g_info);
+
+    cpu_topo::g_info = cpu_topo::classify(8, nullptr, 0);
+    commpage::install();
+    const bool hom_ok = cluster_pages_match(cpu_topo::g_info);
+    _exit(het_ok && hom_ok ? 0 : 1);
+  }
+  check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+        "heterogeneous and homogeneous installs keep cluster map consistent");
 
   child = fork();
   if (child == 0) {

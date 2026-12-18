@@ -13,8 +13,11 @@
 //    features, device info, context and completion wait, and nothing the device would carry out.
 #pragma once
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
+
+#include "gpu_link.h"
 
 namespace idroid::gpu {
 
@@ -48,7 +51,8 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
-// Keep clientless socket ownership stable across the host fork, including calls in flight.
+// Keep clientless sockets and the surface RAM descriptor stable across
+// the host fork. Acquire after the IOSurface local lock.
 void before_fork();
 void after_fork(bool child);
 // In a fork's child: the parent's client and context are not its own.
@@ -57,8 +61,8 @@ void reset_after_fork();
 // A user-client method on a connection of `type`. struct_out_max is the size the caller
 // gave for its struct output. Returns an IOReturn; out keeps the count asked for,
 // struct_out is resized to the bytes produced.
-int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
-               const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
+int32_t method(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
+               const std::string& struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
                std::vector<uint8_t>& struct_out);
 
 // ---- shared events across processes (with a host) ------------------------------------------------
@@ -74,8 +78,8 @@ inline constexpr uint64_t kEventPortTag = 1ull << 63;
 // A new port's name, 0 where the device makes none.
 uint64_t event_port_open();
 // A call on the port `name`. Returns an IOReturn; out keeps the count asked for.
-int32_t event_method(uint64_t name, uint32_t selector, const std::vector<uint64_t>& in,
-                     std::vector<uint64_t>& out);
+int32_t event_method(uint64_t name, uint32_t selector, std::span<const uint64_t> in,
+                     std::span<uint64_t> out);
 // The port's last send right is gone. Called with the IPC tables locked: the host hears of
 // it at this or another process's next call.
 void event_port_gone(uint64_t name);
@@ -93,6 +97,11 @@ void event_signal(uint64_t name, uint64_t value);
 // the compositor gave the swap, and `period_ns` the panel's refresh period, which the host times
 // its part of the frame against (kernel/gpu_link.h's kPresent).
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0);
+
+// The single-layer case with no outstanding release from the previous swap.
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
+                                 uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
+                                 uint64_t signal_name, uint64_t signal_value);
 
 // ---- surfaces in place (with a host) -------------------------------------------------------------
 //

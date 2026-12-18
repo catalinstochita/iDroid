@@ -1880,9 +1880,11 @@ static inline enum AdhocSignResult adhoc_sign_file_info(const char* path, const 
 
 // The entitlements a development signature gives an app whose team is `team`: its
 // application identifier, TEAM.BUNDLE_ID, which is also its one keychain access group,
-// and its team identifier. Returns the XML plist and its DER encoding (malloc'd) or false.
-static inline bool adhoc_app_entitlements(const char* team, const char* bundle_id, uint8_t** xml,
-                                          size_t* xml_len, uint8_t** der, size_t* der_len) {
+// its team identifier and optionally one shared app group. Returns the XML plist and its
+// DER encoding (malloc'd) or false.
+static inline bool adhoc_app_entitlements_with_group(const char* team, const char* bundle_id,
+                                                      const char* group, uint8_t** xml,
+                                                      size_t* xml_len, uint8_t** der, size_t* der_len) {
   *xml = *der = NULL;
   *xml_len = *der_len = 0;
   if (!team || !team[0] || !bundle_id || !bundle_id[0]) return false;
@@ -1901,7 +1903,14 @@ static inline bool adhoc_app_entitlements(const char* team, const char* bundle_i
   adhoc_bytes_xml_text(&x, app);
   adhoc_bytes_str(&x, "</string>\n\t<key>com.apple.developer.team-identifier</key>\n\t<string>");
   adhoc_bytes_xml_text(&x, team);
-  adhoc_bytes_str(&x, "</string>\n\t<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>");
+  adhoc_bytes_str(&x, "</string>\n");
+  if (group) {
+    adhoc_bytes_str(&x, "\t<key>com.apple.security.application-groups</key>\n"
+                        "\t<array>\n\t\t<string>");
+    adhoc_bytes_xml_text(&x, group);
+    adhoc_bytes_str(&x, "</string>\n\t</array>\n");
+  }
+  adhoc_bytes_str(&x, "\t<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>");
   adhoc_bytes_xml_text(&x, app);
   adhoc_bytes_str(&x, "</string>\n\t</array>\n</dict>\n</plist>\n");
 
@@ -1912,6 +1921,14 @@ static inline bool adhoc_app_entitlements(const char* team, const char* bundle_i
   v.len = 0;
   adhoc_bytes_der_string(&v, team);
   adhoc_bytes_der_entry(&dict, "com.apple.developer.team-identifier", &v);
+  if (group) {
+    v.len = 0;
+    adhoc_bytes_der_string(&groups, group);
+    adhoc_bytes_der(&v, 0x30u, groups.data, groups.len);
+    if (groups.failed) v.failed = true;
+    adhoc_bytes_der_entry(&dict, "com.apple.security.application-groups", &v);
+    groups.len = 0;
+  }
   v.len = 0;
   adhoc_bytes_der_string(&groups, app);
   adhoc_bytes_der(&v, 0x30u, groups.data, groups.len);  // SEQUENCE of the groups
@@ -1938,6 +1955,11 @@ static inline bool adhoc_app_entitlements(const char* team, const char* bundle_i
   *der = d.data;
   *der_len = d.len;
   return true;
+}
+
+static inline bool adhoc_app_entitlements(const char* team, const char* bundle_id, uint8_t** xml,
+                                          size_t* xml_len, uint8_t** der, size_t* der_len) {
+  return adhoc_app_entitlements_with_group(team, bundle_id, NULL, xml, xml_len, der, der_len);
 }
 
 // Ad-hoc signs `path` with only an identifier: no team ID, no entitlements.

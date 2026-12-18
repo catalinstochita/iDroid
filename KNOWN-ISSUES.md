@@ -77,7 +77,12 @@ Processors without `paca`/`pacg` (such as the Dimensity 9500): #68 removed that 
 
 ## GPU
 
-Android 10 uses CPU rendering. The GPU host and its Vulkan library need Android 11 or
+A device whose GPU cannot draw for iOS is not supported: the setup guide stops at its GPU
+step. CPU rendering can be chosen there. It is slow: animations and scrolling stutter, and
+some screens and apps do not draw correctly. That is expected, and reports of it are not
+looked into. Earlier versions drew on the CPU there without asking.
+
+Android 10 is among those devices: the GPU host and its Vulkan library need Android 11 or
 later, independent of the Linux kernel version.
 
 | GPU | State |
@@ -107,7 +112,7 @@ official app. Sign your own builds with your own key and package name
 
 ## How to report
 
-Long-press iDroid's icon → **Settings** → **Share logs**, after the problem and before opening the
-app again (each boot overwrites the log), and attach the ZIP file to a
+Right after the problem, before reopening the app (each boot overwrites the log), long-press
+iDroid's icon → **Settings** → **Feedback and diagnostics** → **Share logs**. Attach the ZIP to a
 [bug report](https://github.com/tiann/iDroid/issues/new/choose). A report without logs is closed
 at once; reply to it with them and it is reopened.

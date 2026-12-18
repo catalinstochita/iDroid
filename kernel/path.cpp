@@ -362,16 +362,108 @@ int publish_blob(int fd, const char* src, const char* dst) {
 
 }  // namespace
 
+bool jb_rootless_path(const char* p) {
+  if (!g_root_len || strncmp(p, g_root, g_root_len) || p[g_root_len] != '/') return false;
+  const char* rel = p + g_root_len;
+  return strncmp(rel, "/private/var/jb", 15) == 0 && (rel[15] == 0 || rel[15] == '/');
+}
+
+// Android SELinux denies file:link on app_data_file (EACCES), which breaks dpkg's status-old and
+// .dpkg-tmp backup hard links under /private/var/jb. Materialize an atomic sibling copy with
+// preserved guest owner/mode and publish via RENAME_NOREPLACE so EEXIST semantics stay intact.
+int copy_jb_link(const char* src, const char* dst) {
+  struct stat dst_st;
+  if (lstat(dst, &dst_st) == 0) return EEXIST;
+  struct stat st;
+  if (lstat(src, &st) != 0) return errno;
+  if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) return EPERM;
+
+  static std::atomic<uint64_t> seq{0};
+  const char* slash = strrchr(dst, '/');
+  std::string dir = slash ? std::string(dst, static_cast<size_t>(slash - dst + 1)) : std::string();
+  char suffix[64];
+  snprintf(suffix, sizeof suffix, ".idroid-link-%d-%llu",
+           static_cast<int>(syscall(SYS_gettid)),
+           static_cast<unsigned long long>(seq.fetch_add(1, std::memory_order_relaxed)));
+  std::string tmp = dir + suffix;
+
+  if (S_ISLNK(st.st_mode)) {
+    char target[kMax];
+    ssize_t len = readlink(src, target, sizeof target - 1);
+    if (len < 0) return errno;
+    target[len] = '\0';
+    if (symlink(target, tmp.c_str()) != 0) return errno;
+    if (syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) != 0) {
+      int e = errno;
+      unlink(tmp.c_str());
+      return e;
+    }
+    return 0;
+  }
+
+  darwin::apply_guest_mode(st, src, -1, false);
+  int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (in < 0) return errno;
+  int out = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (out < 0) {
+    int e = errno;
+    close(in);
+    return e;
+  }
+  char buf[65536];
+  int copy_err = 0;
+  for (;;) {
+    ssize_t n = read(in, buf, sizeof buf);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      copy_err = errno;
+      break;
+    }
+    if (n == 0) break;
+    for (ssize_t w = 0; w < n;) {
+      ssize_t k = write(out, buf + w, static_cast<size_t>(n - w));
+      if (k < 0) {
+        if (errno == EINTR) continue;
+        copy_err = errno;
+        break;
+      }
+      w += k;
+    }
+    if (copy_err) break;
+  }
+  close(in);
+  if (!copy_err) {
+    (void)darwin::set_owner(tmp.c_str(), out, st.st_uid, st.st_gid, false, true);
+    (void)darwin::set_guest_mode(tmp.c_str(), out, st.st_mode & 07777, false);
+  }
+  if (close(out) != 0 && !copy_err) copy_err = errno;
+  if (copy_err) {
+    unlink(tmp.c_str());
+    return copy_err;
+  }
+  if (syscall(SYS_renameat2, AT_FDCWD, tmp.c_str(), AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) != 0) {
+    int e = errno;
+    unlink(tmp.c_str());
+    return e;
+  }
+  return 0;
+}
+
 int link_fallback(const char* src, const char* dst, int error) {
   if (error != EACCES && error != EPERM) return error;
-  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/' || !network_cache_link(src, dst))
+  if (strncmp(src, g_root, g_root_len) || src[g_root_len] != '/') return error;
+  if (network_cache_link(src, dst)) {
+    struct stat st;
+    if (!lstat(dst, &st)) return EEXIST;
+    int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return errno;
+    error = flock(fd, LOCK_EX) ? errno : publish_blob(fd, src, dst);
+    close(fd);
     return error;
-  struct stat st;
-  if (!lstat(dst, &st)) return EEXIST;
-  int fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0) return errno;
-  error = flock(fd, LOCK_EX) ? errno : publish_blob(fd, src, dst);
-  close(fd);
+  }
+  if (jb_rootless_path(src) && jb_rootless_path(dst)) {
+    return copy_jb_link(src, dst);
+  }
   return error;
 }
 

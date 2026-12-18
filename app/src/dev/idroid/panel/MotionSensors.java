@@ -295,14 +295,15 @@ final class MotionSensors implements SensorEventListener {
             case 3:  orient = 4; break;  // LandscapeRight (90 deg CW)
             default: orient = 1; break;  // Portrait
         }
-        boolean changed = orient != displayOrientation;
+        // A rotation reaches us again at layout. Replaying the old face-up/down
+        // reading then can cancel the turn before iOS has laid out the app.
+        if (orient == displayOrientation) return;
         displayOrientation = orient;
-        int cur = changed ? orient : effectiveOrientation();
-        if (micros[ORIENTATION] != 0 && held != cur) {
-            held = cur;
-            link.sensor(System.nanoTime(), ORIENTATION, cur, 0, 0);
+        if (micros[ORIENTATION] != 0 && held != orient) {
+            held = orient;
+            link.sensor(System.nanoTime(), ORIENTATION, orient, 0, 0);
         } else {
-            link.sensor(0, ORIENTATION, cur, 0, 1);
+            link.sensor(0, ORIENTATION, orient, 0, 1);
         }
     }
 
@@ -336,15 +337,16 @@ final class MotionSensors implements SensorEventListener {
         public void onSensorChanged(SensorEvent e) {
             // Preserve UIDeviceOrientationFaceUp (5) and FaceDown (6) from gravity Z while
             // returning to Android's display-derived orientation (1..4) whenever upright.
-            int fromG = MotionAxes.fromGravity(e.values, G, cachedPortraitRotation,
-                    flatOrientation != 0 ? flatOrientation : displayOrientation);
-            int nextFlat = (fromG == 5 || fromG == 6) ? fromG : 0;
             synchronized (MotionSensors.this) {
-                if (nextFlat == flatOrientation && !reportOrientation) return;
+                int fromG = MotionAxes.fromGravity(e.values, G, cachedPortraitRotation, effectiveOrientation());
+                int nextFlat = (fromG == 5 || fromG == 6) ? fromG : 0;
+                boolean unchanged = nextFlat == flatOrientation;
                 boolean forced = reportOrientation;
+                if (unchanged && !forced) return;
                 reportOrientation = false;
                 flatOrientation = nextFlat;
-                int cur = effectiveOrientation();
+                // First touch refreshes the last turn unless gravity actually changed.
+                int cur = unchanged && held == displayOrientation ? held : effectiveOrientation();
                 if (micros[ORIENTATION] != 0 && (cur != held || forced)) {
                     held = cur;
                     long nanos = e.timestamp - (SystemClock.elapsedRealtimeNanos() - System.nanoTime());

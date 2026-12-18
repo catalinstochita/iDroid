@@ -58,6 +58,7 @@ typedef struct {
   NDR_record_t ndr;
   kern_return_t ret;
   uint64_t bytes_reclaimed;
+  uint64_t timestamp;
   mach_msg_trailer_t trailer;
 } bytes_rep_t;
 
@@ -161,11 +162,12 @@ static kern_return_t reclaim_query(mach_port_t target, uint64_t* addr, uint64_t*
   return m.rep.ret;
 }
 
-static kern_return_t accounting_trap(mach_port_name_t target, uint64_t* bytes) {
+static kern_return_t accounting_trap(mach_port_name_t target, uint64_t* bytes, uint64_t* ts) {
   register uint64_t x0 asm("x0") = (uint64_t)target;
   register uint64_t x1 asm("x1") = (uint64_t)(uintptr_t)bytes;
+  register uint64_t x2 asm("x2") = (uint64_t)(uintptr_t)ts;
   register int64_t x16 asm("x16") = -63;
-  asm volatile("svc #0x80" : "+r"(x0) : "r"(x1), "r"(x16) : "cc", "memory");
+  asm volatile("svc #0x80" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x16) : "cc", "memory");
   return (kern_return_t)x0;
 }
 
@@ -206,9 +208,9 @@ int main(void) {
       memset(p2, 0x7b, 16384);
 
       uint8_t* base = (uint8_t*)(uintptr_t)addr;
-      _Atomic uint64_t* head = (_Atomic uint64_t*)(base + 80);
-      _Atomic uint64_t* tail = (_Atomic uint64_t*)(base + 96);
-      reclaim_entry_t* entries = (reclaim_entry_t*)(base + 112);
+      _Atomic uint64_t* head = (_Atomic uint64_t*)(base + 88);
+      _Atomic uint64_t* tail = (_Atomic uint64_t*)(base + 104);
+      reclaim_entry_t* entries = (reclaim_entry_t*)(base + 128);
 
       entries[0] = (reclaim_entry_t){(uint64_t)(uintptr_t)p1, 16384, 1 /*FREE*/, {0}};
       entries[1] = (reclaim_entry_t){(uint64_t)(uintptr_t)p2, 16384, 2 /*DEALLOCATE*/, {0}};
@@ -278,11 +280,12 @@ int main(void) {
 
   // Accounting trap succeeds for self and rejects non-task port.
   {
-    uint64_t bytes = 12345;
-    kr = accounting_trap(self, &bytes);
-    kern_return_t bad_kr = accounting_trap(host, &bytes);
-    int ok = (kr == KERN_SUCCESS && bytes == 0 && bad_kr == KERN_INVALID_TASK_CODE);
-    printf("accounting trap: kr=%#x bad_kr=%#x -> %s\n", kr, bad_kr, ok ? "ok" : "FAIL");
+    uint64_t bytes = 12345, ts = 0;
+    kr = accounting_trap(self, &bytes, &ts);
+    kern_return_t bad_kr = accounting_trap(host, &bytes, &ts);
+    int ok = (kr == KERN_SUCCESS && bytes == 0 && ts > 0 && bad_kr == KERN_INVALID_TASK_CODE);
+    printf("accounting trap: kr=%#x ts=%llu bad_kr=%#x -> %s\n", kr, (unsigned long long)ts, bad_kr,
+           ok ? "ok" : "FAIL");
     bad += !ok;
   }
 
